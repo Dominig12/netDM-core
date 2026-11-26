@@ -75,7 +75,7 @@ internal sealed partial class NetRunHostService
             // Real packet receipts of the transport, aged on the transport's own quantum. The projector
             // filters them to the nodes this observer may see before they reach the client (UI-003).
             var nowTick = _game.CurrentTick;
-            var packets = _game.RecentPackets(64)
+            var packets = _game.RecentPackets(1_024)
                 .Select(receipt => new TrafficPacketView(receipt.From, receipt.To, receipt.Bytes,
                     receipt.Status.ToString().ToLowerInvariant(),
                     Math.Max(0, (nowTick - receipt.CompletedTick) * 100)))

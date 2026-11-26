@@ -177,7 +177,7 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
 
     private HostIpcResult Actions(JsonElement? payload)
     {
-        var limit = Clamp(Integer(payload, "limit"), 1, 512, 128);
+        var limit = Clamp(Integer(payload, "limit"), 1, 4_096, 1_024);
         var catalogue = netrun.Actions(limit);
         return new HostIpcResult(true, null, new
         {
@@ -288,7 +288,7 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
     {
         if (payload is not { ValueKind: JsonValueKind.Object } body || Text(body, "principal") is not { Length: > 0 } name)
             return new HostIpcResult(false, "invalid_request", null);
-        var limit = Clamp(Integer(body, "limit"), 1, 512, 128);
+        var limit = Clamp(Integer(body, "limit"), 1, 16_384, 2_048);
         var now = netrun.State(1).NowMilliseconds;
         var records = netrun.Knowledge(name, limit);
         return new HostIpcResult(true, null, new
@@ -313,7 +313,7 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
     {
         if (payload is not { ValueKind: JsonValueKind.Object } body || Text(body, "principal") is not { Length: > 0 } name)
             return new HostIpcResult(false, "invalid_request", null);
-        var limit = Clamp(Integer(body, "limit"), 1, 256, 64);
+        var limit = Clamp(Integer(body, "limit"), 1, 8_192, 1_024);
         var views = netrun.View(name, limit);
         return new HostIpcResult(true, null, new { count = views.Length, hosts = views });
     }
@@ -323,9 +323,9 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
     {
         if (payload is not { ValueKind: JsonValueKind.Object } body || Text(body, "principal") is not { Length: > 0 } name)
             return new HostIpcResult(false, "invalid_request", null);
-        var hosts = Clamp(Integer(body, "hosts"), 1, 256, 64);
-        var actions = Clamp(Integer(body, "actions"), 1, 256, 64);
-        var operations = Clamp(Integer(body, "operations"), 0, 64, 12);
+        var hosts = Clamp(Integer(body, "hosts"), 1, 8_192, 1_024);
+        var actions = Clamp(Integer(body, "actions"), 1, 4_096, 512);
+        var operations = Clamp(Integer(body, "operations"), 0, 512, 64);
         return new HostIpcResult(true, null, netrun.Panel(name, hosts, actions, operations));
     }
 
@@ -583,7 +583,7 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
 
     private HostIpcResult State(JsonElement? payload)
     {
-        var limit = Clamp(Integer(payload, "limit"), 1, 1_024, 256);
+        var limit = Clamp(Integer(payload, "limit"), 1, 16_384, 2_048);
         return new HostIpcResult(true, null, netrun.State(limit));
     }
 

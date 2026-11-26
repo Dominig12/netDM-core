@@ -361,7 +361,7 @@ public sealed class RadioPacketTransport
     /// </summary>
     public PacketDeliveryReceipt[] RecentReceipts(int limit)
     {
-        if (limit is < 1 or > 256)
+        if (limit is < 1 or > 8_192)
             throw new ArgumentOutOfRangeException(nameof(limit));
         lock (_gate)
         {
@@ -381,7 +381,7 @@ public sealed class RadioPacketTransport
     public PacketReceiptPage CaptureReceipts(long afterSequence = 0, int limit = 128)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(afterSequence);
-        if (limit is < 1 or > 256)
+        if (limit is < 1 or > 8_192)
             throw new ArgumentOutOfRangeException(nameof(limit));
         lock (_gate)
         {

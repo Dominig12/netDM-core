@@ -1,13 +1,14 @@
 namespace NetRun.Core;
 
 public sealed record NetRunRuntimeOptions(
-    int MaxHosts = 16_384,
+    int MaxHosts = 65_536,
     int MaxReservations = 32_768,
     int MaxGrants = 32_768,
     int MaxEffects = 16_384,
     int MaxOperations = 16_384,
     int MaxPrincipals = 65_536,
-    int MaxKnowledgePerObserver = 1_024,
+    // A station-sized map may expose thousands of nodes to one operator's knowledge.
+    int MaxKnowledgePerObserver = 16_384,
     bool RegisterMvpEffects = true,
     bool RegisterBuiltinActions = true);
 

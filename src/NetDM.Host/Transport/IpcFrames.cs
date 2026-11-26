@@ -1,12 +1,14 @@
 using System.Buffers.Binary;
+using NetDM.Services;
 
 namespace NetDM.Host.Transport;
 
 internal sealed class IpcFrames(Stream stream, bool framed)
 {
-    public const int MaxBodyBytes = 48 * 1024;
-    public const int LegacyMaxBodyBytes = 60 * 1024;
-    private const int LegacyMaxRequestBytes = 64 * 1024;
+    /// <summary>The framed body ceiling, generated from contracts/ipc-1.1.json (1 MiB for large map views).</summary>
+    public const int MaxBodyBytes = IpcContract.FrameBodyBytes;
+    public const int LegacyMaxBodyBytes = IpcContract.LegacyFrameBodyBytes;
+    private const int LegacyMaxRequestBytes = IpcContract.LegacyRequestBytes;
     private readonly byte[] _input = new byte[4096];
     private readonly byte[] _header = new byte[4];
     private int _position, _length;

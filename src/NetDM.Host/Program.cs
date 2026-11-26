@@ -118,7 +118,7 @@ app.MapGet("/api/map", (NetworkRuntime runtime,
     int? minX, int? minY, int? maxX, int? maxY, int? z, int? limit) =>
 {
     var snapshot = runtime.Topology.Snapshot;
-    var maxNodes = Math.Clamp(limit ?? 4000, 1, 8000);
+    var maxNodes = Math.Clamp(limit ?? 20_000, 1, 50_000);
     var left = minX ?? -100;
     var top = minY ?? -100;
     var right = maxX ?? 1000;
@@ -186,7 +186,7 @@ app.MapGet("/api/game/map", (GameNetworkService game,
     var bottom = maxY ?? 1000;
     if (left > right || top > bottom)
         return Results.BadRequest(new { error = "Invalid viewport bounds." });
-    var maxNodes = Math.Clamp(limit ?? 4_000, 1, 8_000);
+    var maxNodes = Math.Clamp(limit ?? 20_000, 1, 50_000);
     var layer = z ?? 1;
     var nodes = TopologyStore.QueryViewport(physical,
         left, top, right, bottom, layer, maxNodes);

@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using NetDM.Core;
+using NetDM.Services;
 
 namespace NetDM.Host.Transport;
 
@@ -8,10 +9,12 @@ internal sealed class WorldSnapshotStage(string id, int chunks, int facts, long 
     Func<IReadOnlyList<TopologyChange>, IReadOnlyList<RadioNodeUpdate>, GameNetworkService.Session> prepareSnapshot,
     bool apcMap = false)
 {
-    public const int MaxFacts = 32_768;
-    public const int MaxChunks = 512;
-    public const int MaxChunkFacts = 128;
-    public const int MaxDeltaFacts = 4_096;
+    // Generated from contracts/ipc-1.1.json: a station-sized world (~10k nodes with links, radios and APC
+    // facts) must fit one staged snapshot, so the fact budget is in the hundreds of thousands.
+    public const int MaxFacts = IpcContract.MaxFacts;
+    public const int MaxChunks = IpcContract.MaxChunks;
+    public const int MaxChunkFacts = IpcContract.MaxChunkFacts;
+    public const int MaxDeltaFacts = IpcContract.MaxDeltaFacts;
 
     private readonly List<TopologyChange> _topology = [];
     private readonly List<RadioNodeUpdate> _radios = [];

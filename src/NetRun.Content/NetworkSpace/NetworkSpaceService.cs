@@ -19,9 +19,9 @@ namespace NetRun.Content;
 /// </summary>
 public sealed partial class NetworkSpaceService
 {
-    public const int DefaultRadius = 3, MaxRadius = 8, MaxScanNodes = 256, ScanEveryMs = 10_000, FreshMs = 60_000;
-    public const int MaxOperators = 64, MaxNodes = 512, MaxLinks = 1024, MaxServices = 512, MaxRemovals = 256;
-    public const int MaxPageItems = 64, MaxPageChars = 3600;
+    public const int DefaultRadius = 3, MaxRadius = 8, MaxScanNodes = 4_096, ScanEveryMs = 10_000, FreshMs = 60_000;
+    public const int MaxOperators = 64, MaxNodes = 8_192, MaxLinks = 16_384, MaxServices = 8_192, MaxRemovals = 4_096;
+    public const int MaxPageItems = 1_024, MaxPageChars = 65_536;
 
     /// <summary>One thing an operator knows: a node "n|id|role|x|y|z", a link "l|a|b|state" or a service "s|instance|type|node".</summary>
     private sealed class Item

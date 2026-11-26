@@ -52,12 +52,12 @@ public sealed record ServicePolicy(AccessScope Discover = AccessScope.Domain,
     AccessScope Subscribe = AccessScope.Domain, AccessScope Invoke = AccessScope.Domain);
 
 public sealed record ServiceRuntimeOptions(
-    int MaxEndpoints = 65_536, int MaxServicesPerEndpoint = 8, int MaxServices = 8_192,
-    int MaxSubscriptionsPerEndpoint = 16, int MaxSubscriptions = 16_384, int MaxFanout = 32,
-    int MaxActiveDeliveries = 8_192, int MaxInboxEntries = 4_096, int MaxInboxBytes = 4 * 1024 * 1024,
-    int MaxQueuePending = 16, int DeliveryHistory = 8_192, int EnvelopeBytes = 96,
+    int MaxEndpoints = 65_536, int MaxServicesPerEndpoint = 8, int MaxServices = 65_536,
+    int MaxSubscriptionsPerEndpoint = 16, int MaxSubscriptions = 65_536, int MaxFanout = 32,
+    int MaxActiveDeliveries = 32_768, int MaxInboxEntries = 16_384, int MaxInboxBytes = 32 * 1024 * 1024,
+    int MaxQueuePending = 16, int DeliveryHistory = 65_536, int EnvelopeBytes = 96,
     int DefaultTimeoutTicks = 50, int MaxTimeoutTicks = 900, int AckTimeoutTicks = 600,
-    int MaxOperations = 16_384, int MaxActiveOperationsPerEndpoint = 8, int MaxPendingCommandsPerProvider = 16,
+    int MaxOperations = 65_536, int MaxActiveOperationsPerEndpoint = 8, int MaxPendingCommandsPerProvider = 16,
     long ScanRetentionTicks = 300,
     int MaxDiscoverFanout = 16, int MaxResultAttempts = 3, int ResultTimeoutTicks = 300,
     int MaxSubmissionAttempts = 8,

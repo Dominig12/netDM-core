@@ -7,25 +7,25 @@ public static class IpcContract
 {
     public const int ProtocolMajor = 1;
     public const int ProtocolMinor = 1;
-    public const int FrameBodyBytes = 49152;
+    public const int FrameBodyBytes = 1048576;
     public const int HelloFrameTimeoutSeconds = 5;
     public const int LegacyFrameBodyBytes = 61440;
     public const int LegacyReceiptPageLimit = 256;
     public const int LegacyRequestBytes = 65536;
     public const int MaxChunkFacts = 128;
-    public const int MaxChunks = 512;
+    public const int MaxChunks = 2048;
     public const int MaxConnections = 16;
-    public const int MaxDeliveryPageBytes = 32768;
-    public const int MaxDeltaFacts = 4096;
-    public const int MaxFacts = 32768;
-    public const int MaxFrameBytes = 49152;
-    public const int MaxPendingResponseBytes = 2097152;
+    public const int MaxDeliveryPageBytes = 262144;
+    public const int MaxDeltaFacts = 65536;
+    public const int MaxFacts = 262144;
+    public const int MaxFrameBytes = 1048576;
+    public const int MaxPendingResponseBytes = 16777216;
     public const int MaxPendingResponses = 256;
-    public const int MaxViewBytes = 40960;
-    public const int MaxViewNodes = 2048;
-    public const int MaxWriteBatchBytes = 65536;
+    public const int MaxViewBytes = 921600;
+    public const int MaxViewNodes = 20000;
+    public const int MaxWriteBatchBytes = 524288;
     public const int OwnerFrameTimeoutSeconds = 30;
-    public const int PipeBufferBytes = 65536;
+    public const int PipeBufferBytes = 524288;
     public const int ReceiptPageLimit = 32;
     public const int ResponseWriteTimeoutSeconds = 5;
 

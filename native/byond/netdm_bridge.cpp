@@ -14,7 +14,7 @@
 
 namespace {
 constexpr size_t kMaxLegacyBody = 60 * 1024;
-constexpr size_t kMaxFrameBody = 48 * 1024;
+constexpr size_t kMaxFrameBody = 1024 * 1024;
 constexpr size_t kOutbound = 256;
 constexpr size_t kInbound = 1024;
 // Bounded work per worker iteration, so one direction cannot starve the other.

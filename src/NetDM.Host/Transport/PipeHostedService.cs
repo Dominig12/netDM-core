@@ -21,14 +21,15 @@ public sealed class PipeHostedService(NetworkRuntime runtime, PriorityWorkSchedu
     IConfiguration configuration, ILogger<PipeHostedService> log)
     : BackgroundService
 {
-    private const int MaxConnections = 16;
+    private const int MaxConnections = IpcContract.MaxConnections;
     // Responses are written by one task per connection, so reading commands never
     // waits for the peer to drain replies. A peer that stops reading is fenced.
-    private const int MaxPendingResponses = 256;
-    private const int MaxPendingResponseBytes = 2 * 1024 * 1024;
-    private const int MaxWriteBatchBytes = 64 * 1024;
-    // Explicit pipe buffers: with the default the writer rendezvous with each read.
-    private const int PipeBufferBytes = 64 * 1024;
+    private const int MaxPendingResponses = IpcContract.MaxPendingResponses;
+    // A large known map is one legitimate response: the capacity is in the generated contract.
+    private const int MaxPendingResponseBytes = IpcContract.MaxPendingResponseBytes;
+    private const int MaxWriteBatchBytes = IpcContract.MaxWriteBatchBytes;
+    // Explicit pipe buffers: with the default the writer rendezvous with each read. One maximum frame fits.
+    private const int PipeBufferBytes = IpcContract.PipeBufferBytes;
     private readonly SemaphoreSlim _connectionSlots = new(MaxConnections, MaxConnections);
     /// <summary>
     /// How long the game may stay silent before its network work is refused. DM heartbeats about once a second,
@@ -856,9 +857,10 @@ public sealed class PipeHostedService(NetworkRuntime runtime, PriorityWorkSchedu
     /// <summary>Legacy game_radio facts default their range; device facts must state it.</summary>
     private const int DefaultRadioRange = 14;
 
-    private const int MaxViewNodes = 2048;
-    // Leaves room for the response envelope inside one 48 KiB frame.
-    private const int MaxViewBytes = 40 * 1024;
+    // The map view bounds are generated from contracts/ipc-1.1.json: a real station may have ~10k nodes.
+    private const int MaxViewNodes = IpcContract.MaxViewNodes;
+    // Leaves room for the response envelope inside one generated maximum frame.
+    private const int MaxViewBytes = IpcContract.MaxViewBytes;
 
     /// <summary>
     /// Nodes of one level as [id, x, y, flags], wired links as [a, b], radio associations of
@@ -994,8 +996,8 @@ public sealed class PipeHostedService(NetworkRuntime runtime, PriorityWorkSchedu
         return (topology, radios, geometry, apcs, access);
     }
 
-    // A page always fits a 48 KiB frame together with its envelope.
-    private const int MaxDeliveryPageBytes = 32 * 1024;
+    // A page fits one generated maximum frame together with its envelope.
+    private const int MaxDeliveryPageBytes = IpcContract.MaxDeliveryPageBytes;
 
     /// <summary>
     /// Domain commands are dispatched after the session fence and sequence checks.

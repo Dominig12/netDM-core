@@ -59,7 +59,7 @@ function Read-Frame($Stream) {
         $header = [byte[]]::new(4)
         [void]$Stream.ReadExactlyAsync($header, 0, 4, $deadline.Token).AsTask().GetAwaiter().GetResult()
         $length = [Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($header, 0))
-        if ($length -lt 1 -or $length -gt 49152) { throw "Invalid response size $length" }
+        if ($length -lt 1 -or $length -gt 1048576) { throw "Invalid response size $length" }
         $body = [byte[]]::new($length)
         [void]$Stream.ReadExactlyAsync($body, 0, $length, $deadline.Token).AsTask().GetAwaiter().GetResult()
         return [Text.Encoding]::UTF8.GetString($body) | ConvertFrom-Json -AsHashtable
@@ -113,7 +113,7 @@ try {
         serverId = 'station-β'; roundEpoch = [guid]::NewGuid().ToString() }
     Send-Frame $owner $hello -Fragment
     $session = Read-Frame $owner
-    Assert-True ($session.ok -and $session.session.maxFrameBytes -eq 49152 -and
+    Assert-True ($session.ok -and $session.session.maxFrameBytes -eq 1048576 -and
         $session.session.serverId -ceq $hello.serverId -and $session.nextSequence -is [string]) 'fragmented UTF-8 hello'
 
     $visitor = Open-Stream
@@ -164,7 +164,7 @@ try {
     $page = (Invoke-Request @{ op = 'packet_receipts'; afterSequence = '0' } '7').receiptPage
     Assert-True ($page.latestSequence -ceq '0' -and $page.receipts.Count -eq 0) 'old packet cannot appear in new stream'
 
-    $oversize = [BitConverter]::GetBytes([Net.IPAddress]::HostToNetworkOrder([int]49153))
+    $oversize = [BitConverter]::GetBytes([Net.IPAddress]::HostToNetworkOrder([int]1048577))
     $owner.Write($oversize, 0, 4) # No payload. Rejection must happen at the header.
     $deadline = [Threading.CancellationTokenSource]::new(2000)
     try {
@@ -2281,9 +2281,3 @@ finally {
     $damageHost.Dispose()
     Remove-Item -LiteralPath $damageWork -Recurse -Force -ErrorAction SilentlyContinue
 }
-
-
-
-
-
-

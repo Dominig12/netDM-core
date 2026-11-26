@@ -107,6 +107,10 @@ public sealed class NetRunProjector
             now = runtime.NowMilliseconds,
             ticks,
             principal = principal.Value,
+            // The physical network under the digital overlay: the same map the netDM window draws, limited to
+            // the nodes of hosts this observer actually knows, with their real world coordinates and the
+            // physical links between them. NETRUN is an overlay over NETDM, not a second schematic world.
+            network = NetworkView(physical, views),
             hosts = views,
             links = Links(physical, views),
             // Real movement the observer may see, for the map layer (§15.2). Nothing here is invented.
@@ -237,6 +241,42 @@ public sealed class NetRunProjector
     /// drawn, and neither end of a traced move is a host the projection did not already contain.
     /// </summary>
     /// <summary>
+    /// The physical map under the NETRUN overlay: nodes of the digital hosts this observer knows, at their
+    /// real published positions, plus the physical links between them. A node the observer never learned
+    /// about is not sent; the client filters nothing on its own (§15.3, UI-003).
+    /// </summary>
+    private static object NetworkView(TopologySnapshot physical, ObservationView[] views)
+    {
+        var known = new HashSet<NodeId>();
+        foreach (var view in views)
+            if (view.Node != 0)
+                known.Add(new NodeId(view.Node));
+        if (known.Count == 0)
+            return new { levels = Array.Empty<int>(), nodes = Array.Empty<object>(), edges = Array.Empty<object>() };
+        var nodes = new List<object>(known.Count);
+        var visible = new HashSet<ulong>();
+        var levels = new SortedSet<int>();
+        foreach (var node in physical.Nodes.Values)
+        {
+            if (!known.Contains(node.Id) || node.Position is not { } at)
+                continue;
+            visible.Add(node.Id.Value);
+            levels.Add(at.Z);
+            nodes.Add(new { id = node.Id.Value, x = at.X, y = at.Y, z = at.Z });
+        }
+        var edges = new List<object>();
+        foreach (var node in physical.Nodes.Values)
+        {
+            if (!visible.Contains(node.Id.Value))
+                continue;
+            foreach (var link in node.Links.Values)
+                if (node.Id.Value < link.To.Value && visible.Contains(link.To.Value))
+                    edges.Add(new { a = node.Id.Value, b = link.To.Value });
+        }
+        return new { levels = levels.ToArray(), nodes = nodes.ToArray(), edges = edges.ToArray() };
+    }
+
+    /// <summary>
     /// Packets whose both endpoints are nodes of hosts this observer already knows. Filtering happens here,
     /// before serialization: a hidden node never reaches the client, not even as an endpoint of a real packet
     /// (UI-003, §15.3).
@@ -249,7 +289,7 @@ public sealed class NetRunProjector
         foreach (var view in views)
             if (view.Node != 0)
                 visible.Add(new NodeId(view.Node));
-        var result = new List<object>(Math.Min(packets.Count, 64));
+        var result = new List<object>(Math.Min(packets.Count, 1_024));
         foreach (var packet in packets)
         {
             if (!visible.Contains(packet.From) || !visible.Contains(packet.To))
@@ -262,7 +302,7 @@ public sealed class NetRunProjector
                 status = packet.Status,
                 ageMs = packet.AgeMilliseconds
             });
-            if (result.Count >= 64)
+            if (result.Count >= 1_024)
                 break;
         }
         return result.ToArray();
