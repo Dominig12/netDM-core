@@ -2,22 +2,34 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using NetDM.Core;
-using NetDM.Host.Transport;
 using NetDM.Services;
 using NetDM.Services.Shell;
 
-namespace NetDM.Host.Diagnostics;
+namespace NetRun.Content;
 
 /// <summary>
 /// network.shell (§14.6, P11): a device runs a pipeline or script. The directory is read through the
 /// asker's delivery, so visibility is the asker's and reachability is the device's.
 /// </summary>
-public static class ShellHost
+public sealed class ShellCommandService : IHostServiceExtension
 {
-    public const string ServiceType = "network.shell";
+    public const string Type = "network.shell";
+    public string ServiceType => Type;
     public const int MaxRows = 64, MaxOutputChars = 4096;
     private static readonly ShellLimits Limits = new(MaxRecords: MaxRows);
     private static readonly string ActionKeyNamespace = $"sh.{Guid.NewGuid():N}";
+
+    private readonly ShellPrograms _programs;
+    private readonly NetworkSpaceService _space;
+
+    public ShellCommandService(ShellPrograms programs, NetworkSpaceService space)
+    {
+        _programs = programs ?? throw new ArgumentNullException(nameof(programs));
+        _space = space ?? throw new ArgumentNullException(nameof(space));
+    }
+
+    /// <summary>The device-shell program frontend, shared with the network-space <c>act</c> command.</summary>
+    internal ShellPrograms Programs => _programs;
 
     /// <summary>
     /// Whose line it is and where it runs. A line that arrived as a command reads through its delivery; a
@@ -29,17 +41,22 @@ public static class ShellHost
     internal sealed record Scope(EndpointKey Initiator, string Instance, NodeId Origin, long? DeliveryId, string KeyPrefix,
         EndpointKey? Publisher = null, EndpointKey? InvocationHost = null);
 
-    internal static JsonElement Answer(GameNetworkService game, GameNetworkService.Session session, HostCommand command, out Action? applied)
+    public JsonElement Answer(IGameNetwork game, HostCommand command, out Action? onAccepted)
     {
+        onAccepted = null;
+        var session = game.CaptureSession();
         using var arguments = JsonDocument.Parse(command.Arguments);
-        if (NetworkSpace.TryAnswer(game, session, command, arguments.RootElement, out var reply, out applied))
+        if (_space.TryAnswer(game, session, this, command, arguments.RootElement, out var reply, out var applied))
+        {
+            onAccepted = applied;
             return reply;
+        }
         if (command.Command is "start" or "check" or "stop" or "migrate")
-            return ShellPrograms.Answer(session, command, arguments.RootElement, out applied);
+            return _programs.Answer(session, command, arguments.RootElement, out onAccepted);
         var scope = new Scope(command.InitiatorKey, command.Instance, command.ProviderNode, command.DeliveryId,
             $"{ActionKeyNamespace}.{command.DeliveryId.ToString(CultureInfo.InvariantCulture)}",
             command.InitiatorKey == command.ProviderKey ? command.ProviderKey : null);
-        var source = new Source(game, session, scope);
+        var source = new Source(game, session, scope, _space, _programs.List);
         var sink = new Sink(session, scope);
         var result = command.Command == "run_script"
             ? NetShell.RunScript(arguments.RootElement.GetProperty("source").GetString()!, source, Limits, sink)
@@ -116,7 +133,7 @@ public static class ShellHost
     /// over the network like the result of any command. Alone: <c>invoke instance command name=value…</c>;
     /// after a pipeline: <c>… | invoke command name=value…</c> for the <c>instance</c> of each record.
     /// </summary>
-    internal sealed class Sink(GameNetworkService.Session session, Scope command) : IShellSink
+    internal sealed class Sink(IGameSession session, Scope command) : IShellSink
     {
         private readonly string _keyPrefix = command.KeyPrefix;
         private readonly NetworkInteractionTools _tools = new(session.Services);
@@ -227,7 +244,7 @@ public static class ShellHost
                 }
 
                 var verb = (string)arguments.Positional[^1];
-                if (descriptor.ServiceType == ServiceType)
+                if (descriptor.ServiceType == Type)
                 {
                     done.Add(Record(("instance", instance), ("command", verb),
                         ("status", "forbidden"), ("operation", "")));
@@ -266,7 +283,7 @@ public static class ShellHost
         }
     }
 
-    internal sealed class Source(GameNetworkService game, GameNetworkService.Session session, Scope command,
+    internal sealed class Source(IGameNetwork game, IGameSession session, Scope command, NetworkSpaceService space, Func<IGameSession, Scope, IReadOnlyList<ShellRecord>> listPrograms,
         long? eventAfter = null, IReadOnlyDictionary<string, string>? watchAliases = null) : IShellSource
     {
         private const int DirectoryCandidates = 2048;
@@ -380,7 +397,7 @@ public static class ShellHost
                 return args.Positional.Count == 0 && args.Named.All(pair => pair switch
                 {
                     { Key: "type" or "prefix", Value: string text } => ServiceNames.IsValid(text),
-                    { Key: "hops", Value: long hops } => hops is >= 0 and <= QueryHost.MaxHopsFilter,
+                    { Key: "hops", Value: long hops } => hops is >= 0 and <= QueryContent.MaxHopsFilter,
                     _ => false
                 }) ? null : "services [-type <serviceType>] [-prefix <instance prefix>] [-hops <0-64>]";
             if (name == "trace")
@@ -395,7 +412,7 @@ public static class ShellHost
 
         /// <summary>Known wire ids for `nodes` and for the window's Tab completion.</summary>
         private IReadOnlyList<string> KnownNodes() =>
-            NetworkSpace.KnownNodeIds(command.Initiator, session.Packets.ReceiptStreamId, DirectoryCandidates);
+            space.KnownNodeIds(command.Initiator, session.Packets.ReceiptStreamId, DirectoryCandidates);
 
         /// <summary>`api [type [command]]`: what the reachable services offer, without opening their code.
         /// No type groups the directory; a type lists commands with their arguments; a command lists every
@@ -512,11 +529,11 @@ public static class ShellHost
                         _ => field.Value.GetString() ?? ""
                     }))];
                 case "programs":
-                    return ShellPrograms.List(session, command);
+                    return listPrograms(session, command);
                 case "events":
                     return ReadAcknowledgedEvents(arguments, maxRecords);
                 case "jobs":
-                    return QueryHost.Jobs(session.Services, command.Initiator, maxRecords, command.DeliveryId is null ? null : command.Instance)
+                    return QueryContent.Jobs(session.Services, command.Initiator, maxRecords, command.DeliveryId is null ? null : command.Instance)
                         .Select(job => Record(("operation", job.Operation), ("instance", job.Instance), ("command", job.Command),
                             ("outcome", job.Outcome), ("result", job.Result), ("reason", job.Reason))).ToArray();
                 case "route":
@@ -528,7 +545,7 @@ public static class ShellHost
                         : session.Services.DiscoverableNode(command.Initiator, routed);
                     if (service is not { } serviceNode)
                         return [];
-                    var path = NetworkDiagnostics.Route(world, origin, serviceNode, QueryHost.ReachBudget);
+                    var path = NetworkDiagnostics.Route(world, origin, serviceNode, QueryContent.ReachBudget);
                     if (path.State != NetworkDiagnostics.Reachable)
                         return [Record(("hop", 0L), ("node", ""), ("link", path.State))];
                     return path.Nodes.Select((hop, index) => Record(("hop", (long)index), ("node", hop.Node.Value.ToString(CultureInfo.InvariantCulture)),
@@ -548,7 +565,7 @@ public static class ShellHost
                     if (query.Slice.More)
                         return Fail("too many services: narrow with -type or -prefix", out error);
                     var targets = query.Slice.Entries.Select(entry => entry.Node).Where(node => node != origin).ToHashSet();
-                    var reached = SharedMediumNetwork.ReachAll(world, origin, targets, QueryHost.ReachBudget, out var exhausted);
+                    var reached = SharedMediumNetwork.ReachAll(world, origin, targets, QueryContent.ReachBudget, out var exhausted);
                     if (exhausted)
                         return Fail("the network is too large to search from here", out error);
                     return query.Slice.Entries
@@ -571,7 +588,7 @@ public static class ShellHost
                     var target = (long)arguments.Positional[0];
                     if (_graphQueriesRemaining-- <= 0)
                         return Fail("network search budget exceeded (services and trace share two searches)", out error);
-                    var trace = NetworkDiagnostics.Trace(world, origin, new NodeId((ulong)target), QueryHost.ReachBudget);
+                    var trace = NetworkDiagnostics.Trace(world, origin, new NodeId((ulong)target), QueryContent.ReachBudget);
                     return [Record(("node", target.ToString(CultureInfo.InvariantCulture)), ("state", trace.State), ("hops", (long)trace.Hops),
                         ("radioHops", (long)trace.RadioHops), ("ticks", (long)trace.Ticks))];
                 default:

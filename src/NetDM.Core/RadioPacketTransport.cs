@@ -39,10 +39,13 @@ public enum PacketCompletionReason : byte
 }
 
 /// <summary>One terminal event per accepted, tracked packet.</summary>
+/// <param name="From">Node the packet was accepted at; the first node of its last route.</param>
+/// <param name="To">Node the packet was addressed to.</param>
 public sealed record PacketDeliveryReceipt(
     long Sequence, long PacketId, string RequestId, PacketTrafficClass TrafficClass,
     PacketCompletionStatus Status, PacketCompletionReason Reason,
-    long CreatedTick, long CompletedTick, int Bytes, int SuccessfulHops);
+    long CreatedTick, long CompletedTick, int Bytes, int SuccessfulHops,
+    NodeId From = default, NodeId To = default);
 
 /// <summary>
 /// Poll by passing back NextSequence. Gap means the consumer must resynchronize:
@@ -236,6 +239,7 @@ public sealed class RadioPacketTransport
         public long Id = id;
         public readonly PacketTrafficClass TrafficClass = trafficClass;
         public IReadOnlyList<NodeId> Path = route.Path;
+        public readonly NodeId Source = route.Path.Count > 0 ? route.Path[0] : default;
         public readonly NodeId Destination = route.Path[^1];
         public int Index;
         public readonly int Bytes = size;
@@ -350,6 +354,30 @@ public sealed class RadioPacketTransport
     /// replay window, not an unbounded durable message broker. Consumers MUST
     /// check both StreamId and Gap. A missing receipt cannot imply success.
     /// </summary>
+    /// <summary>
+    /// Newest-first receipts of finished packets, including both endpoints of the route. This is the
+    /// source of the traffic layer on the map (§15.2): a packet is drawn between the nodes the transport
+    /// actually used, never invented from service calls (UI-003).
+    /// </summary>
+    public PacketDeliveryReceipt[] RecentReceipts(int limit)
+    {
+        if (limit is < 1 or > 256)
+            throw new ArgumentOutOfRangeException(nameof(limit));
+        lock (_gate)
+        {
+            var count = Math.Min(limit, _receipts.Count);
+            var result = new PacketDeliveryReceipt[count];
+            var index = count - 1;
+            foreach (var receipt in _receipts.Reverse())
+            {
+                result[index--] = receipt;
+                if (index < 0)
+                    break;
+            }
+            return result;
+        }
+    }
+
     public PacketReceiptPage CaptureReceipts(long afterSequence = 0, int limit = 128)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(afterSequence);
@@ -385,7 +413,7 @@ public sealed class RadioPacketTransport
         var receipt = new PacketDeliveryReceipt(sequence, packet.Id,
             packet.RequestId, packet.TrafficClass, status, reason,
             packet.CreatedTick, Math.Max(packet.CreatedTick, tick),
-            packet.Bytes, packet.SuccessfulHops);
+            packet.Bytes, packet.SuccessfulHops, packet.Source, packet.Destination);
         _terminalObserver?.Invoke(receipt);
         if (_settings.ReceiptHistoryCapacity == 0) return;
         if (_receipts.Count == _settings.ReceiptHistoryCapacity) _receipts.Dequeue();

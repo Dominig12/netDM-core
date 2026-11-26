@@ -1,7 +1,8 @@
 using System.Globalization;
 using System.Text;
+using NetRun.Core;
 
-namespace NetRun.Core;
+namespace NetRun.Runtime;
 
 /// <summary>
 /// A program as text a player can keep, paste and share (SCRIPT-003). The format is a small line language

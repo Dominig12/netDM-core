@@ -69,6 +69,14 @@ if ($groups -contains 'host') {
             pwsh -NoProfile -File scripts/check-ipc-contract.ps1
         }
     } { param($out) $out -match 'IPC_CONTRACT_PASS' }
+    Invoke-Check 'IPC contract generated' {
+        if (Test-Path -LiteralPath $GameRepository) {
+            pwsh -NoProfile -File scripts/gen-ipc-contract.ps1 -Check -GameRepository $GameRepository
+        }
+        else {
+            pwsh -NoProfile -File scripts/gen-ipc-contract.ps1 -Check
+        }
+    } { param($out) $out -match 'IPC_CONTRACT_GEN_OK' }
 }
 if ($groups -contains 'tgui') {
     $tgui = Join-Path $GameRepository 'tgui'

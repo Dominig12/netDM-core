@@ -10,10 +10,10 @@ namespace NetDM.Host.Transport;
 /// Observatory benchmark. Topology changes are applied via its own radio
 /// medium to preserve ownership and one coherent routing snapshot.
 /// </summary>
-public sealed class GameNetworkService : IHostedService, IAsyncDisposable
+public sealed class GameNetworkService : IHostedService, IAsyncDisposable, IGameNetwork
 {
     /// <summary>Topology, transport and services share one runtime and reset together.</summary>
-    internal sealed record Session(SharedMediumNetwork Medium, RadioPacketTransport Packets, ServiceRuntime Services);
+    internal sealed record Session(SharedMediumNetwork Medium, RadioPacketTransport Packets, ServiceRuntime Services) : IGameSession;
 
     private readonly SchemaRegistry _schemas;
     internal NetworkBotBehaviorRegistry BotBehaviors { get; }
@@ -89,8 +89,20 @@ public sealed class GameNetworkService : IHostedService, IAsyncDisposable
 
     public long CurrentTick => Now();
     internal Session CaptureSession() => Current;
+
+    // IGameNetwork: the narrow transport surface content services are allowed to see. The concrete session
+    // stays internal; content captures it only as IGameSession and reads the same three owners.
+    IGameSession IGameNetwork.CaptureSession() => Current;
+
+    NetworkBotBehaviorRegistry IGameNetwork.BotBehaviors => BotBehaviors;
+
+    (SharedMediumSnapshot World, WiringReport Wiring)? IGameNetwork.CapturePowerState(IGameSession session) =>
+        session is Session captured ? CapturePowerState(captured) : null;
     public Guid StreamId => Current.Packets.ReceiptStreamId;
     public SharedMediumSnapshot Snapshot => Current.Medium.Snapshot;
+
+    /// <summary>Terminal receipts of recent packets, with both endpoints of the route each one took.</summary>
+    public PacketDeliveryReceipt[] RecentPackets(int limit) => Current.Packets.RecentReceipts(limit);
     internal bool WorkersReady => Volatile.Read(ref _tickTask) is { IsCompleted: false } &&
         Volatile.Read(ref _rerouteTask) is { IsCompleted: false } &&
         

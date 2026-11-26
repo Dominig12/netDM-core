@@ -1,4 +1,6 @@
-namespace NetRun.Core;
+using NetRun.Core;
+
+namespace NetRun.Runtime;
 
 /// <summary>
 /// What one step of a program does (§7.1, §11.3). The vocabulary is deliberately tiny: a program can invoke

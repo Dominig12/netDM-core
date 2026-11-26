@@ -344,6 +344,8 @@ public sealed class ActionPipeline(
         // a neighbour's (RES-001). None means the action cost nothing in that pool.
         public ReservationId ComputeReservation = ReservationId.None;
         public ReservationId MemoryReservation = ReservationId.None;
+        /// <summary>When a prepared operation stops holding its window; 0 when it was never prepared.</summary>
+        public long PrepareExpiresAt;
     }
 
     private enum OperationState : byte
@@ -568,11 +570,11 @@ public sealed class ActionPipeline(
             return new PrepareOutcome(Map(memory.Status), operationId, null, Reason: memory.Status.ToString());
         }
 
+        var prepareExpiresAt = checked(now + _options.PrepareLifetimeMilliseconds);
         var prepared = new PreparedAction(operationId, context, action, authorization.Token,
-            compute.Reservation, memory.Reservation,
-            checked(now + _options.PrepareLifetimeMilliseconds));
+            compute.Reservation, memory.Reservation, prepareExpiresAt);
         Record(operationId, descriptor, request, digest, OperationState.Preparing, null,
-            compute.Reservation, memory.Reservation);
+            compute.Reservation, memory.Reservation, prepareExpiresAt);
         _idempotency[(request.Principal.Value, request.IdempotencyKey)] = operationId.Value;
         _prepared.Add((prepared.PrepareExpiresAtMilliseconds, operationId.Value));
         return new PrepareOutcome(ActionStatus.Prepared, operationId, prepared);
@@ -790,6 +792,42 @@ public sealed class ActionPipeline(
         return cancelled;
     }
 
+    /// <summary>
+    /// Closes the work one revoked grant authorized (SVC-003, AT-08). Prepared operations lose their holds
+    /// and their window at once; operations already dispatched are marked cancelled so a late confirmation
+    /// cannot be credited as a success. The transport may still have delivered the command — the target
+    /// keeps its own authoritative checks — but the origin no longer has a right that could justify it, and
+    /// its outcome is never reported as committed.
+    /// </summary>
+    public int CancelRevoked(PrincipalId subject, HostId target, string reason)
+    {
+        if (subject.IsNone || target.IsNone)
+            return 0;
+        var cancelled = 0;
+        foreach (var record in _operations.Values.ToArray())
+        {
+            if (record.Principal != subject || record.TargetHost != target)
+                continue;
+            switch (record.State)
+            {
+                case OperationState.Preparing:
+                    ReclaimReserves(record);
+                    _prepared.Remove((record.PrepareExpiresAt, record.Id.Value));
+                    break;
+                case OperationState.InTransit:
+                    // The reserves were already spent at dispatch; only the outcome is still open.
+                    break;
+                default:
+                    continue;
+            }
+            record.State = OperationState.Cancelled;
+            record.Reason = reason;
+            record.CompletedAt = _clock.NowMilliseconds;
+            cancelled++;
+        }
+        return cancelled;
+    }
+
     /// <summary>The principal that started an operation, or none when it is not this runtime's.</summary>
     public PrincipalId OwnerOf(OperationId id) =>
         _operations.TryGetValue(id.Value, out var record) ? record.Principal : PrincipalId.None;
@@ -923,14 +961,15 @@ public sealed class ActionPipeline(
 
     private void Record(OperationId id, ActionDescriptor descriptor, in ActionRequest request, string digest,
         OperationState state, string? reason, ReservationId computeReservation = default,
-        ReservationId memoryReservation = default)
+        ReservationId memoryReservation = default, long prepareExpiresAt = 0)
     {
         _operations[id.Value] = new OperationRecord(id, descriptor, request, digest, _clock.NowMilliseconds)
         {
             State = state,
             Reason = reason,
             ComputeReservation = computeReservation,
-            MemoryReservation = memoryReservation
+            MemoryReservation = memoryReservation,
+            PrepareExpiresAt = prepareExpiresAt
         };
     }
 

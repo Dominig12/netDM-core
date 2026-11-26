@@ -12,6 +12,7 @@ $work = [IO.Directory]::CreateTempSubdirectory('netdm-world-').FullName
 $pipe = 'netdm-world-' + [guid]::NewGuid().ToString('N')
 Copy-Item -LiteralPath (Join-Path $root 'tests/byond-world/smoke.dme'),
     (Join-Path $root 'tests/byond-world/smoke.dm'), (Join-Path $root 'dm/netdm_bridge.dm'),
+    (Join-Path $root 'dm/netdm_bridge_ops.g.dm'),
     (Join-Path $root 'dm/netdm_services.dm') -Destination $work
 Copy-Item -LiteralPath $BridgeDll -Destination (Join-Path $work 'netdm_byond.dll')
 Set-Content -LiteralPath (Join-Path $work 'bridge-path.dm') -Value '#define NETDM_DLL "./netdm_byond.dll"'

@@ -1,11 +1,10 @@
 using System.Globalization;
 using System.Text.Json;
 using NetDM.Core;
-using NetDM.Host.Transport;
 using NetDM.Services;
 using NetDM.Services.Shell;
 
-namespace NetDM.Host.Diagnostics;
+namespace NetRun.Content;
 
 /// <summary>
 /// Programs of the network shell (§14.6): a script that stays on a device after the request that started
@@ -23,8 +22,15 @@ namespace NetDM.Host.Diagnostics;
 /// per device and in total, evaluations per second, fuel per evaluation, the wait and the runs of a rule.
 /// All calls come from the one loop that answers Host commands, so there is no locking here.
 /// </summary>
-public static class ShellPrograms
+public sealed class ShellPrograms
 {
+    private readonly NetworkSpaceService _space;
+
+    public ShellPrograms(NetworkSpaceService space, Action<long, bool>? writeTiming = null)
+    {
+        _space = space ?? throw new ArgumentNullException(nameof(space));
+        _writeTiming = writeTiming;
+    }
     public const int MaxPerDevice = 4, MaxTotal = 64, MaxPhases = 4, MaxRuns = 100;
     /// <summary>
     /// What one program may hold, in formatted characters: its own <c>$state</c>, the event and results it
@@ -33,7 +39,7 @@ public static class ShellPrograms
     /// </summary>
     public const int MaxStateBytes = 4096;
     /// <summary>The budget in force: <see cref="MaxStateBytes"/> unless NetDM:ProgramStateBytes sets another (256–65536).</summary>
-    public static int StateBudget { get; set; } = MaxStateBytes;
+    public int StateBudget { get; set; } = MaxStateBytes;
     /// <summary>Bounds of <c>every N</c>: a timer program runs at most once in this many seconds.</summary>
     public const int MinEverySeconds = 10, MaxEverySeconds = 3600;
     public const int EvaluateEveryMs = 1000, PassEveryMs = 250, WaitDeadlineMs = 30_000;
@@ -52,23 +58,22 @@ public static class ShellPrograms
             Events == other.Events;
     }
 
-    private static long _programsRevision;
+    private long _programsRevision;
 
     /// <summary>P10 counters: due passes, rule evaluations, rules skipped as unchanged, rules that fired, phases run.</summary>
-    public static long Passes, Evaluations, Unchanged, Fired, PhasesRun;
+    public long Passes, Evaluations, Unchanged, Fired, PhasesRun;
     /// <summary>Whether the last <see cref="Tick"/> was a due pass.</summary>
-    public static bool Due { get; private set; }
-    public static int Count => Programs.Count;
+    public bool Due { get; private set; }
+    public int Count => Programs.Count;
 
-    /// <summary>Durations of durable writes of the programs file.</summary>
-    public static readonly StageTimer Writes = new();
+    /// <summary>Measures a durable write of the programs file (P10); supplied by the composition root.</summary>
+    private readonly Action<long, bool>? _writeTiming;
 
-    public static void ResetCounters()
+    public void ResetCounters()
     {
         Passes = Evaluations = Unchanged = Fired = PhasesRun = 0;
-        Writes.Reset();
     }
-    private static string? _programsText;
+    private string? _programsText;
     /// <summary>
     /// What all programs of one device may spend in a minute: fuel of rule evaluations and phases, and
     /// commands they try to send. A device over its budget holds its programs ("throttled") until the
@@ -83,9 +88,9 @@ public static class ShellPrograms
         public int Actions;
     }
 
-    private static readonly Dictionary<string, Budget> Budgets = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Budget> Budgets = new(StringComparer.Ordinal);
 
-    private static Budget BudgetOf(string instance, long now)
+    private Budget BudgetOf(string instance, long now)
     {
         if (!Budgets.TryGetValue(instance, out var budget))
             Budgets[instance] = budget = new Budget();
@@ -98,13 +103,13 @@ public static class ShellPrograms
         return budget;
     }
 
-    private static bool Afford(Program program, long now)
+    private bool Afford(Program program, long now)
     {
         var budget = BudgetOf(program.Instance, now);
         return budget.Fuel < DeviceFuelPerWindow && budget.Actions < DeviceActionsPerWindow;
     }
 
-    private static void Charge(Program program, long fuel, int actions)
+    private void Charge(Program program, long fuel, int actions)
     {
         var budget = BudgetOf(program.Instance, Environment.TickCount64);
         budget.Fuel += fuel;
@@ -113,7 +118,7 @@ public static class ShellPrograms
     }
 
     /// <summary>Holds a program until its device's budget window ends; it continues where it stood.</summary>
-    private static void Throttle(Program program, long now)
+    private void Throttle(Program program, long now)
     {
         if (program.State != "throttled")
             program.ThrottledFrom = program.State;
@@ -193,14 +198,14 @@ public static class ShellPrograms
     private sealed record SavedFile(int Version, Guid Round, int NextId, List<SavedProgram> Programs, List<Moved>? Moves = null);
 
     /// <summary>Recent migrations, oldest first, at most <see cref="MaxTotal"/>.</summary>
-    private static readonly List<Moved> Moves = [];
+    private readonly List<Moved> Moves = [];
 
-    private static (string Directory, Guid Round)? _pendingBind;
-    private static readonly object BindGate = new();
-    private static string? _path;
-    private static Guid _round;
-    private static string? _written, _writtenStructure;
-    private static long _lastWrite;
+    private (string Directory, Guid Round)? _pendingBind;
+    private readonly object BindGate = new();
+    private string? _path;
+    private Guid _round;
+    private string? _written, _writtenStructure;
+    private long _lastWrite;
     /// <summary>
     /// What restoring depends on (programs, their state, phase, runs, the "phase runs" mark) is written at
     /// once. Fuel, reasons and last observations only change what a restored program reports: they are
@@ -209,16 +214,16 @@ public static class ShellPrograms
     public const int LazyWriteMs = 5_000;
 
     /// <summary>The last failure to write the programs file, or null; programs keep running in memory.</summary>
-    public static string? SaveError { get; private set; }
+    public string? SaveError { get; private set; }
 
     /// <summary>Called when a session names its round; applied by the loop that runs the programs.</summary>
-    public static void Bind(string directory, Guid round)
+    public void Bind(string directory, Guid round)
     {
         lock (BindGate)
             _pendingBind = (directory, round);
     }
 
-    private static void ApplyBind()
+    private void ApplyBind()
     {
         (string Directory, Guid Round)? bind;
         lock (BindGate)
@@ -255,7 +260,7 @@ public static class ShellPrograms
         }
     }
 
-    private static Program Restore(SavedProgram saved, long now)
+    private Program Restore(SavedProgram saved, long now)
     {
         var program = new Program
         {
@@ -285,7 +290,7 @@ public static class ShellPrograms
     }
 
     /// <summary>A new runtime: operations of the old one are gone, so a wait ends with unknown outcomes.</summary>
-    private static void Forget(Program program)
+    private void Forget(Program program)
     {
         program.Waiting = program.Sent.Select(_ => 0L).ToArray();
         program.WaitUntil = 0;
@@ -301,7 +306,7 @@ public static class ShellPrograms
         program.DetachedSince = 0;
     }
 
-    private static ShellRecord Record(Dictionary<string, JsonElement> fields) => new(fields.ToDictionary(pair => pair.Key, pair => pair.Value.ValueKind switch
+    private ShellRecord Record(Dictionary<string, JsonElement> fields) => new(fields.ToDictionary(pair => pair.Key, pair => pair.Value.ValueKind switch
     {
         JsonValueKind.Number when pair.Value.TryGetInt64(out var whole) => (object)whole,
         JsonValueKind.Number => pair.Value.GetDouble(),
@@ -310,14 +315,14 @@ public static class ShellPrograms
         _ => pair.Value.GetString() ?? ""
     }, StringComparer.Ordinal));
 
-    private static List<Dictionary<string, JsonElement>> Fields(IReadOnlyList<ShellRecord> records) =>
+    private List<Dictionary<string, JsonElement>> Fields(IReadOnlyList<ShellRecord> records) =>
         records.Select(record => record.Fields.ToDictionary(pair => pair.Key, pair => JsonSerializer.SerializeToElement(pair.Value), StringComparer.Ordinal)).ToList();
 
     /// <summary>
     /// Writes the programs when they differ from what is on disk: temporary file, then rename. A change
     /// restoring depends on, or <paramref name="durable"/>, is written now; the rest waits for <see cref="LazyWriteMs"/>.
     /// </summary>
-    private static void Save(bool durable = false)
+    private void Save(bool durable = false)
     {
         // What "programs" shows, without fuel: a rule's own spending must not wake it again.
         var visible = string.Join(";", Programs.Select(program =>
@@ -365,7 +370,7 @@ public static class ShellPrograms
             _writtenStructure = structure;
             _lastWrite = now;
             SaveError = null;
-            Writes.Record(writeStarted, true);
+            _writeTiming?.Invoke(writeStarted, true);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -373,14 +378,14 @@ public static class ShellPrograms
         }
     }
 
-    private static readonly List<Program> Programs = [];
-    private static Guid _stream;
-    private static int _nextId;
-    private static long _nextPass;
+    private readonly List<Program> Programs = [];
+    private Guid _stream;
+    private int _nextId;
+    private long _nextPass;
 
     /// <summary>Per-session lease of subscriptions owned by resident programs, never by DM or player watches.</summary>
     private sealed record WatchLease(ProgramWatch Declaration, long DirectoryRevision, long RetryAt);
-    private static readonly Dictionary<(EndpointKey Owner, string Key), WatchLease> WatchLeases = [];
+    private readonly Dictionary<(EndpointKey Owner, string Key), WatchLease> WatchLeases = [];
 
     /// <summary>
     /// Reconcile declared watches under each program owner's rights, without any alternate transport.
@@ -388,7 +393,7 @@ public static class ShellPrograms
     /// routed publication and a receiver-side DM acknowledgement before a rule can read them.
     /// A missing service is retried on directory changes or after a bounded delay.
     /// </summary>
-    private static void ReconcileWatches(GameNetworkService game, GameNetworkService.Session session, long now)
+    private void ReconcileWatches(IGameNetwork game, IGameSession session, long now)
     {
         if (game.CapturePowerState(session) is not { } power)
             return;
@@ -434,7 +439,7 @@ public static class ShellPrograms
         }
     }
 
-    private static void Sync(GameNetworkService.Session session)
+    private void Sync(IGameSession session)
     {
         ApplyBind();
         if (_stream == session.Packets.ReceiptStreamId)
@@ -447,7 +452,7 @@ public static class ShellPrograms
             Forget(program);
     }
 
-    internal static JsonElement Answer(GameNetworkService.Session session, HostCommand command, JsonElement arguments, out Action? applied)
+    internal JsonElement Answer(IGameSession session, HostCommand command, JsonElement arguments, out Action? applied)
     {
         applied = null;
         Sync(session);
@@ -466,7 +471,7 @@ public static class ShellPrograms
         var checkOnly = command.Command == "check";
         var name = arguments.GetProperty("name").GetString() ?? "";
         var text = arguments.GetProperty("source").GetString() ?? "";
-        object Refuse(string status, string error, int position = 0) => new { status, error = ShellHost.Printable(error), position };
+        object Refuse(string status, string error, int position = 0) => new { status, error = ShellCommandService.Printable(error), position };
         if (!ServiceNames.IsValid(name))
             return JsonSerializer.SerializeToElement(Refuse("invalid_argument", "a program needs a name of letters, digits, '.', '_' or '-'"));
 
@@ -560,16 +565,16 @@ public static class ShellPrograms
         {
             var checkedRule = rule.Length == 0
                 ? new ShellResult(ShellStatus.ParseError, [], 0, "on needs a pipeline")
-                : NetShell.RunScript("if " + rule + "\nend", silent, ShellHost.ProgramLimits, silent,
+                : NetShell.RunScript("if " + rule + "\nend", silent, ShellCommandService.ProgramLimits, silent,
                     validateSource: (commandName, args, variable) => commandName == "programs"
-                        ? "programs cannot be a rule source" : ShellHost.Source.Validate(commandName, args, variable));
+                        ? "programs cannot be a rule source" : ShellCommandService.Source.Validate(commandName, args, variable));
             if (!checkedRule.Ok)
                 return JsonSerializer.SerializeToElement(Refuse(Code(checkedRule.Status), checkedRule.Error ?? "", Math.Max(0, checkedRule.Position - 1)));
         }
         foreach (var (phase, start) in phases)
         {
-            var checkedPhase = NetShell.RunScript(phase, silent, ShellHost.ProgramLimits, silent, presets,
-                ShellHost.Source.Validate, ShellHost.Sink.Validate);
+            var checkedPhase = NetShell.RunScript(phase, silent, ShellCommandService.ProgramLimits, silent, presets,
+                ShellCommandService.Source.Validate, ShellCommandService.Sink.Validate);
             if (!checkedPhase.Ok)
                 return JsonSerializer.SerializeToElement(Refuse(Code(checkedPhase.Status), checkedPhase.Error ?? "", start + checkedPhase.Position));
         }
@@ -600,11 +605,11 @@ public static class ShellPrograms
     /// again) and activate (the copy at the target, generation + 1) happen in one step of the one loop that runs
     /// programs, so at no moment two copies run. The owner's rights stay its own: a new device lends nothing.
     /// </summary>
-    private static JsonElement Migrate(GameNetworkService.Session session, HostCommand command, JsonElement arguments, out Action? applied)
+    private JsonElement Migrate(IGameSession session, HostCommand command, JsonElement arguments, out Action? applied)
     {
         applied = null;
         object Answer(string status, string? error = null, int program = 0) =>
-            error is null ? new { status, program } : new { status, program, error = ShellHost.Printable(error) };
+            error is null ? new { status, program } : new { status, program, error = ShellCommandService.Printable(error) };
         var id = (int)arguments.GetProperty("program").GetDouble();
         var to = arguments.GetProperty("to").GetString() ?? "";
         var found = Programs.Find(program => program.Id == id && program.Instance == command.Instance &&
@@ -616,10 +621,10 @@ public static class ShellPrograms
         if (found.State is "waiting" || found.InPhase)
             return JsonSerializer.SerializeToElement(Answer("busy", "the program waits for its commands: migrate it after", id));
         // The target is a shell the owner may see and call, as it could itself; hidden and missing look the same.
-        if (session.Services.DiscoverableProvider(found.Owner, to) is not { ServiceType: ShellHost.ServiceType } target ||
+        if (session.Services.DiscoverableProvider(found.Owner, to) is not { ServiceType: ShellCommandService.Type } target ||
             session.Services.ResidentCommandNode(found.Owner, target.Provider, to) is null)
             return JsonSerializer.SerializeToElement(Answer("forbidden", "no shell the owner may use there", id));
-        if (NetworkDiagnostics.Trace(session.Medium.Snapshot, command.ProviderNode, target.Node, QueryHost.ReachBudget).State !=
+        if (NetworkDiagnostics.Trace(session.Medium.Snapshot, command.ProviderNode, target.Node, QueryContent.ReachBudget).State !=
             NetworkDiagnostics.Reachable)
             return JsonSerializer.SerializeToElement(Answer("unreachable", "the target device is out of reach from here", id));
         if (Programs.Count(program => !program.Finished && program.Instance == to) >= MaxPerDevice)
@@ -638,7 +643,7 @@ public static class ShellPrograms
             moved.Reads = null;
             moved.NextEvaluation = 0;
             found.State = "migrated";
-            found.Reason = ShellHost.Printable($"moved to {to}");
+            found.Reason = ShellCommandService.Printable($"moved to {to}");
             found.Waiting = [];
             Programs.Add(moved);
             Moves.Add(new Moved(found.Id, command.Instance, found.Name, found.Owner.Id, found.Source, to, generation));
@@ -649,7 +654,7 @@ public static class ShellPrograms
         return JsonSerializer.SerializeToElement(new { status = "migrated", program = id, to, generation });
     }
 
-    private static string Code(ShellStatus status) => status switch
+    private string Code(ShellStatus status) => status switch
     {
         ShellStatus.UnknownCommand => "unknown_command",
         ShellStatus.LimitExceeded or ShellStatus.FuelExhausted => "limit_exceeded",
@@ -670,21 +675,21 @@ public static class ShellPrograms
     }
 
     /// <summary>The asker's own programs on this device.</summary>
-    internal static IReadOnlyList<ShellRecord> List(GameNetworkService.Session session, ShellHost.Scope scope)
+    internal IReadOnlyList<ShellRecord> List(IGameSession session, ShellCommandService.Scope scope)
     {
         Sync(session);
         return Programs.Where(program => program.Instance == scope.Instance && program.Owner == scope.Initiator)
-            .Select(program => ShellHost.Record(("program", (long)program.Id), ("name", program.Name), ("state", program.State),
+            .Select(program => ShellCommandService.Record(("program", (long)program.Id), ("name", program.Name), ("state", program.State),
                 ("runs", (long)program.Runs), ("fuel", program.Fuel), ("memory", (long)StateBytes(program)),
                 ("generation", (long)program.Generation), ("revision", program.Revision), ("reason", program.Reason))).ToArray();
     }
 
     /// <summary>What a program holds now, counted as the formatted text of its records.</summary>
-    private static int StateBytes(Program program) => ShellHost.Format(program.Memory).Length + ShellHost.Format(program.Event).Length +
-        ShellHost.Format(program.Sent).Length + ShellHost.Format(program.Result).Length + (program.LastEvent?.Length ?? 0);
+    private int StateBytes(Program program) => ShellCommandService.Format(program.Memory).Length + ShellCommandService.Format(program.Event).Length +
+        ShellCommandService.Format(program.Sent).Length + ShellCommandService.Format(program.Result).Length + (program.LastEvent?.Length ?? 0);
 
     /// <summary>Faults a program over its state budget; true when it did.</summary>
-    private static bool OverBudget(Program program)
+    private bool OverBudget(Program program)
     {
         var bytes = StateBytes(program);
         if (bytes <= StateBudget)
@@ -694,7 +699,7 @@ public static class ShellPrograms
     }
 
     /// <summary>One bounded pass over the programs: finished waits continue, due rules are evaluated.</summary>
-    public static void Tick(GameNetworkService game)
+    public void Tick(IGameNetwork game)
     {
         var now = Environment.TickCount64;
         Due = now >= _nextPass;
@@ -716,7 +721,7 @@ public static class ShellPrograms
             return;
         }
         var sent = false;
-        var due = new List<(Program Program, ShellHost.Scope Scope)>();
+        var due = new List<(Program Program, ShellCommandService.Scope Scope)>();
         for (var index = Programs.Count - 1; index >= 0; index--)
         {
             var program = Programs[index];
@@ -783,7 +788,7 @@ public static class ShellPrograms
             // retiring a durable program. Its old cursor must not suppress new events.
             if (program.IsEventRule && program.EventCursor > session.Services.EventRevisionOf(program.Owner))
                 program.EventCursor = 0;
-            var scope = new ShellHost.Scope(program.Owner, program.Instance, origin, null,
+            var scope = new ShellCommandService.Scope(program.Owner, program.Instance, origin, null,
                 $"pg.{_stream:N}.{program.Id.ToString(CultureInfo.InvariantCulture)}.{program.Runs.ToString(CultureInfo.InvariantCulture)}.{program.Phase.ToString(CultureInfo.InvariantCulture)}",
                 program.Owner == program.Provider ? program.Provider : null,
                 InvocationHost: program.Provider);
@@ -807,21 +812,21 @@ public static class ShellPrograms
                     program.Seen = changes;
                     program.RefreshAt = now + RefreshEveryMs;
                     Evaluations++;
-                    var ruleSource = new ShellHost.Source(game, session, scope,
+                    var ruleSource = new ShellCommandService.Source(game, session, scope, _space, List,
                         program.IsEventRule ? program.EventCursor : null,
                         program.Watches.Length > 0
                             ? program.Watches.ToDictionary(watch => watch.Alias,
                                 watch => watch.SubscriptionKey(program.Id), StringComparer.Ordinal)
                             : null);
-                    var seen = NetShell.Run(program.Rule!, ruleSource, ShellHost.ProgramLimits);
+                    var seen = NetShell.Run(program.Rule!, ruleSource, ShellCommandService.ProgramLimits);
                     program.Reads = ruleSource.Names;
                     Charge(program, seen.FuelUsed, 0);
                     if (!seen.Ok)
                     {
-                        program.Reason = ShellHost.Printable(seen.Error ?? "rule failed"); // The rule keeps watching: a network may heal.
+                        program.Reason = ShellCommandService.Printable(seen.Error ?? "rule failed"); // The rule keeps watching: a network may heal.
                         break;
                     }
-                    var text = ShellHost.Format(seen.Records);
+                    var text = ShellCommandService.Format(seen.Records);
                     if (program.IsEventRule)
                     {
                         // Consume even events excluded by the rule's filters. The sequence
@@ -903,14 +908,14 @@ public static class ShellPrograms
     }
 
     /// <summary>Runs the current phase; returns whether it sent commands. Then the program waits, finishes or watches again.</summary>
-    private static bool RunPhase(GameNetworkService game, GameNetworkService.Session session, Program program, ShellHost.Scope scope)
+    private bool RunPhase(IGameNetwork game, IGameSession session, Program program, ShellCommandService.Scope scope)
     {
         var presets = new Dictionary<string, IReadOnlyList<ShellRecord>>(StringComparer.Ordinal)
         {
             ["event"] = program.Event, ["result"] = program.Result, ["state"] = program.Memory
         };
-        var sink = new ShellHost.Sink(session, scope);
-        var result = NetShell.RunScript(program.Phases[program.Phase], new ShellHost.Source(game, session, scope), ShellHost.ProgramLimits, sink, presets);
+        var sink = new ShellCommandService.Sink(session, scope);
+        var result = NetShell.RunScript(program.Phases[program.Phase], new ShellCommandService.Source(game, session, scope, _space, List), ShellCommandService.ProgramLimits, sink, presets);
         program.InPhase = false;
         var sent = sink.Results.Any(record => record["status"] as string == "sent");
         // Every command a phase tried counts, sent or refused: trying is what floods.
@@ -943,10 +948,10 @@ public static class ShellPrograms
         return sent;
     }
 
-    private static void Finish(Program program, string state, string reason)
+    private void Finish(Program program, string state, string reason)
     {
         program.State = state;
-        program.Reason = ShellHost.Printable(reason);
+        program.Reason = ShellCommandService.Printable(reason);
         program.Waiting = [];
     }
 }

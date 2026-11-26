@@ -8,7 +8,6 @@ public sealed record NetRunRuntimeOptions(
     int MaxOperations = 16_384,
     int MaxPrincipals = 65_536,
     int MaxKnowledgePerObserver = 1_024,
-    int MaxPrograms = 4_096,
     bool RegisterMvpEffects = true,
     bool RegisterBuiltinActions = true);
 
@@ -18,8 +17,7 @@ public sealed record NetRunTickResult(
     int ExpiredReservations,
     int ExpiredEffects,
     int ExpiredOperations,
-    int PublishedEvents,
-    int ProgramInstructions)
+    int PublishedEvents)
 {
     public bool ChangedAnything =>
         ExpiredReservations > 0 || ExpiredEffects > 0 || ExpiredOperations > 0 || PublishedEvents > 0;
@@ -53,10 +51,11 @@ public sealed class NetRunRuntime : IEffectTargets
         Knowledge = new KnowledgeStore(clock, new KnowledgeOptions(MaxPerObserver: _options.MaxKnowledgePerObserver));
         Actions = new ActionPipeline(clock, Hosts, Resources, Authority,
             new ActionPipelineOptions(MaxOperations: _options.MaxOperations));
+        // A revocation ordered before a commit blocks that commit; work already dispatched under the same
+        // right is closed here, so its late confirmation is never credited (SVC-003, AT-08).
+        Authority.Revoked += grant => Actions.CancelRevoked(grant.Subject, grant.Target, "revoked");
         Actions.AttachEffects(Effects);
         Actions.AttachKnowledge(Knowledge);
-        // Programs run through the same pipeline, so they need it to exist first.
-        Programs = new ProgramScheduler(clock, Actions, new ProgramOptions(MaxPrograms: _options.MaxPrograms));
         // Effects change the pools and the lives the runtime owns; without this seam they would only be recorded.
         Effects.AttachTargets(new EffectTargets(this));
         Lives = new DigitalLifeRegistry(clock, Hosts, Resources);
@@ -87,9 +86,6 @@ public sealed class NetRunRuntime : IEffectTargets
     public EffectRegistry Effects { get; }
 
     public KnowledgeStore Knowledge { get; }
-
-    /// <summary>The bounded executor of user programs (§17.3). It runs through the same action pipeline.</summary>
-    public ProgramScheduler Programs { get; }
 
     /// <summary>Digital lives and their cores (§13.4). One identity has exactly one active controlling core.</summary>
     public DigitalLifeRegistry Lives { get; }
@@ -167,7 +163,6 @@ public sealed class NetRunRuntime : IEffectTargets
         // A projection of a host that no longer exists must not keep describing it as alarmed.
         Alerts.Forget(host.Id);
         Actions.CancelTarget(host.Id, "target_destroyed");
-        Programs.CancelHost(host.Id);
         Lives.OnHostDestroyed(host.Id);
         Presences.OnHostDestroyed(host.Id);
         Agents.OnHostDestroyed(host.Id);
@@ -191,15 +186,15 @@ public sealed class NetRunRuntime : IEffectTargets
         var effects = Effects.Tick(now);
         Knowledge.Prune();
         var operations = Actions.ExpirePrepared(now) + Actions.ExpireRemote(now);
-        Programs.Reap();
         Lives.Tick();
         Presences.Tick();
         Agents.Tick();
         // An alarm that nothing renews steps back down on its own, whether or not somebody is watching.
         Alerts.Sweep();
-        var instructions = Programs.Advance(now);
         var published = PublishEvents();
-        return new NetRunTickResult(now, expiredReservations, effects, operations, published, instructions);
+        // User programs are a separate executor owned by the composition root: they advance after the domain
+        // tick, so a step observes the state this tick committed.
+        return new NetRunTickResult(now, expiredReservations, effects, operations, published);
     }
 
     /// <summary>

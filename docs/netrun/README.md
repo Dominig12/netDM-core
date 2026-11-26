@@ -17,12 +17,17 @@
 
 ```powershell
 dotnet build src/NetDM.Host -c Release                 # сборка всего C#-слоя, 0 предупреждений
-dotnet run --project tests/NetRun.Tests -c Release     # домен NETRUN (574 утверждения)
+dotnet run --project tests/NetRun.Tests -c Release     # домен NETRUN (584 утверждения)
 dotnet run --project tests/NetDM.SmokeTests -c Release # транспорт и сервисы
 pwsh -NoProfile -File tests/host-ipc.ps1               # живой Host через IPC: NETDM_IPC_PASS
+pwsh -File scripts/gen-ipc-contract.ps1 -Check         # сгенерированные контракты не устарели
 pwsh -File scripts/check-ipc-contract.ps1 -GameRepository <MOLOT>  # DM↔C# операции: IPC_CONTRACT_PASS
 pwsh -File scripts/check-all.ps1 -Only host            # группа проверок Host целиком
 ```
+
+Состав слоёв: `NetRun.Content` (игровые фронтенды), `NetRun.Observability` (проекции),
+`NetRun.Runtime` (IR/планировщик), `NetRun.Core` (домен), `NetDM.Services`/`NetDM.Core` (транспорт),
+`NetDM.Host` (composition root). Единый IPC-контракт — [contracts/README.md](../../contracts/README.md).
 
 ## Границы, которые нельзя размывать
 

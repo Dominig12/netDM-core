@@ -3,6 +3,8 @@ using System.Text.Json;
 using NetDM.Core;
 using NetDM.Host.Transport;
 using NetDM.Services;
+using NetRun.Content;
+using NetRun.Observability;
 using NetDM.Services.Research;
 
 namespace NetDM.Host.Research;
@@ -16,7 +18,7 @@ namespace NetDM.Host.Research;
 /// once their packet reached the server's node, and the answer travels back as a result leg.
 /// </summary>
 public sealed class ResearchHost(GameNetworkService game, IConfiguration configuration, ILogger<ResearchHost> log,
-    IEnumerable<IHostServiceExtension>? hostServices = null)
+    GameplayContent content, StageTimer programWrites, IEnumerable<IHostServiceExtension>? hostServices = null)
     : BackgroundService
 {
     public const string ServiceType = "research.server";
@@ -25,10 +27,12 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
         (hostServices ?? []).ToDictionary(extension => extension.ServiceType, StringComparer.Ordinal);
     private const int MaxCatalogChunks = 64;
     /// <summary>This loop serves every service the Host runs for a device; diagnostics publishes from it too.</summary>
-    private readonly Diagnostics.DiagnosticsHost.Watch _diagnosticsWatch = Diagnostics.DiagnosticsHost.Watch.Links();
-    private readonly Diagnostics.DiagnosticsHost.Watch _directoryWatch = Diagnostics.QueryHost.DirectoryWatch();
+    private readonly DiagnosticsContent.Watch _diagnosticsWatch = DiagnosticsContent.Watch.Links();
+    private readonly DiagnosticsContent.Watch _directoryWatch = content.Query.DirectoryWatch();
     // P10: how long each stage of the background loop takes when it has work.
-    private readonly Diagnostics.StageTimer _commandsTimer = new(), _linksTimer = new(), _directoryTimer = new(), _programsTimer = new();
+    private readonly StageTimer _commandsTimer = new(), _linksTimer = new(), _directoryTimer = new(), _programsTimer = new();
+    /// <summary>Timing of durable writes of the shell-programs file; the content only reports them.</summary>
+    private readonly StageTimer _programWrites = programWrites;
     private int _resetBackground;
 
     /// <summary>Starts a new background measurement at the next loop pass (load runs measure phase by phase).</summary>
@@ -74,7 +78,7 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
             _round = round;
             _openingSameRound = sameRound;
             // Shell programs of the round live next to its journal.
-            Diagnostics.ShellPrograms.Bind(_directory, round);
+            content.ShellPrograms.Bind(_directory, round);
             // The loop must try now, not after the previous attempt's backoff.
             _opened.Reset();
             Volatile.Write(ref _nextRecovery, 0);
@@ -278,10 +282,10 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
                     },
                     programs = new
                     {
-                        count = Diagnostics.ShellPrograms.Count, passes = Diagnostics.ShellPrograms.Passes,
-                        evaluations = Diagnostics.ShellPrograms.Evaluations, unchanged = Diagnostics.ShellPrograms.Unchanged,
-                        fired = Diagnostics.ShellPrograms.Fired, phases = Diagnostics.ShellPrograms.PhasesRun, timing = _programsTimer.Snapshot(),
-                        writes = Diagnostics.ShellPrograms.Writes.Snapshot()
+                        count = content.ShellPrograms.Count, passes = content.ShellPrograms.Passes,
+                        evaluations = content.ShellPrograms.Evaluations, unchanged = content.ShellPrograms.Unchanged,
+                        fired = content.ShellPrograms.Fired, phases = content.ShellPrograms.PhasesRun, timing = _programsTimer.Snapshot(),
+                        writes = _programWrites.Snapshot()
                     }
                 },
                 commands = Interlocked.Read(ref _commands),
@@ -475,7 +479,7 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
     private const int SyncBatchRecords = 50;
     private long _nextExpiry;
     /// <summary>
-    /// Serializes the two loops' access to the gameplay statics (<c>ShellPrograms</c>, <c>NetworkSpace</c>).
+    /// Serializes the two loops' access to the gameplay content instances (<c>ShellPrograms</c>, <c>NetworkSpace</c>).
     /// They are plain dictionaries with a single-writer contract (ARCH-003); without this lock a command
     /// answer and a program tick could mutate them at the same time.
     /// </summary>
@@ -531,9 +535,9 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
                     {
                         TakeReset();
                         var started = System.Diagnostics.Stopwatch.GetTimestamp();
-                        Diagnostics.ShellPrograms.Tick(game);
-                        Diagnostics.NetworkSpace.Tick(game);
-                        _programsTimer.Record(started, Diagnostics.ShellPrograms.Due && Diagnostics.ShellPrograms.Count > 0);
+                        content.ShellPrograms.Tick(game);
+                        content.NetworkSpace.Tick(game);
+                        _programsTimer.Record(started, content.ShellPrograms.Due && content.ShellPrograms.Count > 0);
                     }
                 }
                 catch (Exception exception)
@@ -548,9 +552,9 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
         {
             if (Interlocked.Exchange(ref _resetBackground, 0) == 0)
                 return;
-            foreach (var stage in new[] { _commandsTimer, _linksTimer, _directoryTimer, _programsTimer })
+            foreach (var stage in new[] { _commandsTimer, _linksTimer, _directoryTimer, _programsTimer, _programWrites })
                 stage.Reset();
-            Diagnostics.ShellPrograms.ResetCounters();
+            content.ShellPrograms.ResetCounters();
         }
 
     /// <summary>Answers the commands that reached research servers; the ledger decides, the network carries the answer.</summary>

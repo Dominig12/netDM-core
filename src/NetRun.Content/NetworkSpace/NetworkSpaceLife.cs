@@ -1,10 +1,9 @@
 using System.Globalization;
 using System.Text.Json;
 using NetDM.Core;
-using NetDM.Host.Transport;
 using NetDM.Services;
 
-namespace NetDM.Host.Diagnostics;
+namespace NetRun.Content;
 
 /// <summary>
 /// Network life (P13): the entities that exist in the network besides the operators who enter it.
@@ -22,35 +21,35 @@ namespace NetDM.Host.Diagnostics;
 /// gets by default. Everything is a ring or a list with an explicit cap; one pass acts on a few bots, so
 /// the packet tick and the presence pass keep their budgets.
 /// </summary>
-public static partial class NetworkSpace
+public sealed partial class NetworkSpaceService
 {
     public const int MaxBots = NetworkLifeRuntime.MaxBots, MaxActivity = NetworkLifeRuntime.MaxActivity, MaxActivityPage = 64, MaxPersonaName = 24, MaxSignature = 4, MaxColours = 8, MaxPersonaStatus = 32, MaxPersonaRole = 24;
     private const int BotPassMs = 1000, BotFirstActionMs = 5000, BotMoveMinMs = 5000, BotMoveMaxMs = 11_000;
     private const int BotActionsPerPass = 2, BotFuel = 400, IntrusionDwellMs = 10_000;
 
-    private static readonly NetworkLifeRuntime Life = new();
+    private readonly NetworkLifeRuntime Life = new();
 
-    private static void RegisterLifeCommands(Dictionary<string, SpaceCommand> commands)
+    private void RegisterLifeCommands(Dictionary<string, SpaceCommand> commands)
     {
-        commands.Add("persona", Reply(static context => PersonaCommand(context.Request, context.Arguments)));
-        commands.Add("life", Reply(static context => LifeCommand(context.Request, context.Arguments,
+        commands.Add("persona", Reply(context => PersonaCommand(context.Request, context.Arguments)));
+        commands.Add("life", Reply(context => LifeCommand(context.Request, context.Arguments,
             KnowledgeOf(context.Request.InitiatorKey, context.Session.Packets.ReceiptStreamId, context.Now), context.Now)));
     }
 
-    private static void EnsureLifeSession(Guid stream)
+    private void EnsureLifeSession(Guid stream)
     {
         if (Life.EnsureSession(stream))
             Channel.Clear(); // Discard previous-round channel messages.
     }
 
-    private static bool? _lifeEnabled;
+    private bool? _lifeEnabled;
 
     /// <summary>The network-space layer is opt-in: an ordinary round does not get bots or personas.</summary>
-    private static bool LifeEnabled => _lifeEnabled ??=
+    private bool LifeEnabled => _lifeEnabled ??=
         Environment.GetEnvironmentVariable("NETDM_NET_LIFE") is "1" or "true" or "TRUE" ||
         Environment.GetEnvironmentVariable("NetDM__NetLife") is "1" or "true" or "TRUE";
 
-    private static Dictionary<string, object> PersonaOf(EndpointKey owner)
+    private Dictionary<string, object> PersonaOf(EndpointKey owner)
     {
         if (Life.Personas.TryGetValue(owner, out var persona))
             return new Dictionary<string, object>
@@ -64,7 +63,7 @@ public static partial class NetworkSpace
     /// The operator's own appearance in the network. Bounded strings, no markup: the window and other
     /// operators only ever render what is stored here, so a persona is never a channel for commands.
     /// </summary>
-    private static JsonElement PersonaCommand(HostCommand command, JsonElement arguments)
+    private JsonElement PersonaCommand(HostCommand command, JsonElement arguments)
     {
         Life.Personas.TryGetValue(command.InitiatorKey, out var persona);
         if (arguments.TryGetProperty("name", out var name) || arguments.TryGetProperty("signature", out _) ||
@@ -106,7 +105,7 @@ public static partial class NetworkSpace
         });
     }
 
-    private static bool Printable(string text) => text.All(character => !char.IsControl(character));
+    private bool Printable(string text) => text.All(character => !char.IsControl(character));
 
     /// <summary>
     /// Entities an operator may see: only bots standing on nodes in their own knowledge. A node the
@@ -115,7 +114,7 @@ public static partial class NetworkSpace
     /// <c>id|name|signature|colour|goal|node|state|moves</c> and activity is
     /// <c>seq|kind|node|name|text</c>, joined by semicolons.
     /// </summary>
-    private static JsonElement LifeCommand(HostCommand command, JsonElement arguments, Knowledge knowledge, long now)
+    private JsonElement LifeCommand(HostCommand command, JsonElement arguments, Knowledge knowledge, long now)
     {
         if (knowledge.Items.Count == 0)
             return JsonSerializer.SerializeToElement(new { status = "no_knowledge" });
@@ -156,7 +155,7 @@ public static partial class NetworkSpace
     }
 
     /// <summary>Free text inside a text list: separators and control characters would break the framing.</summary>
-    private static string Clean(string text) =>
+    private string Clean(string text) =>
         new(text.Select(character => character is '|' or ';' or '\n' or '\r' ? ' ' : character).ToArray());
 
     public const int MaxSpawnPerRequest = 8;
@@ -165,7 +164,7 @@ public static partial class NetworkSpace
     /// Host control plane for the population: a round event, an admin action or a test can seed agents
     /// and retire them. Bounded and opt-in; without the layer every call is refused.
     /// </summary>
-    public static (bool Ok, string? Error, object? Result) Control(GameNetworkService game, JsonElement payload)
+    public (bool Ok, string? Error, object? Result) Control(IGameNetwork game, JsonElement payload)
     {
         if (!LifeEnabled)
             return (false, "life_disabled", null);
@@ -237,17 +236,17 @@ public static partial class NetworkSpace
         }
     }
 
-    private static IEnumerable<NodeId> SpawnNodes(SharedMediumSnapshot world, NodeId? only) =>
+    private IEnumerable<NodeId> SpawnNodes(SharedMediumSnapshot world, NodeId? only) =>
         only is { } node
             ? [node]
             : world.Physical.Nodes.Values.Where(node => node.CanForward && node.Links.Count > 0)
                 .Select(node => node.Id).OrderBy(id => id.Value);
 
-    private static NetworkBot NewBot(NodeId node, INetworkBotBehavior behavior, long now) =>
+    private NetworkBot NewBot(NodeId node, INetworkBotBehavior behavior, long now) =>
         Life.Spawn(node, behavior, now, BotFirstActionMs);
 
     /// <summary>One bounded pass: a few bots move one physical link and leave an activity record.</summary>
-    private static void LifePass(GameNetworkService game, long now)
+    private void LifePass(IGameNetwork game, long now)
     {
         var session = game.CaptureSession();
         EnsureLifeSession(session.Packets.ReceiptStreamId);
@@ -352,7 +351,7 @@ public static partial class NetworkSpace
     /// are the background of the network, not a threat: nothing is spawned on a node the map does not
     /// forward through.
     /// </summary>
-    private static void Populate(SharedMediumSnapshot world, long now, NetworkBotBehaviorRegistry behaviors)
+    private void Populate(SharedMediumSnapshot world, long now, NetworkBotBehaviorRegistry behaviors)
     {
         var entries = behaviors.All;
         if (entries.Count == 0)
@@ -365,7 +364,7 @@ public static partial class NetworkSpace
     /// One step of an intruder towards the nearest live presence: the real cable route decides the next
     /// hop, so an agent never crosses a link the network does not have. Null means no presence is reachable.
     /// </summary>
-    private static (NodeId Next, Presence? Reached)? Hunt(SharedMediumSnapshot world, NetworkBot bot)
+    private (NodeId Next, Presence? Reached)? Hunt(SharedMediumSnapshot world, NetworkBot bot)
     {
         Presence? target = null;
         var best = int.MaxValue;
@@ -373,7 +372,7 @@ public static partial class NetworkSpace
         {
             if (presence.Node == bot.Node)
                 return (bot.Node, presence);
-            var route = NetworkDiagnostics.Route(world, bot.Node, presence.Node, QueryHost.ReachBudget);
+            var route = NetworkDiagnostics.Route(world, bot.Node, presence.Node, QueryContent.ReachBudget);
             if (route.Nodes.Count >= 2 && route.Nodes.Count < best)
             {
                 best = route.Nodes.Count;
@@ -382,15 +381,15 @@ public static partial class NetworkSpace
         }
         if (target is null)
             return null;
-        var hop = NetworkDiagnostics.Route(world, bot.Node, target.Node, QueryHost.ReachBudget);
+        var hop = NetworkDiagnostics.Route(world, bot.Node, target.Node, QueryContent.ReachBudget);
         return hop.Nodes.Count >= 2 ? (hop.Nodes[1].Node, null) : null;
     }
 
-    private static void Record(string kind, NodeId node, string name, string text) =>
+    private void Record(string kind, NodeId node, string name, string text) =>
         Life.Record(kind, node, name, text);
 
     /// <summary>P13: the persona name an operator shows in the activity feed; a default while it is unset.</summary>
-    private static string OperatorName(Presence presence)
+    private string OperatorName(Presence presence)
     {
         if (presence.Masked)
             return "скрытый оператор";

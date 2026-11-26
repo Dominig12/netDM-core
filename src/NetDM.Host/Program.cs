@@ -1,5 +1,10 @@
 using NetDM.Core;
 using NetDM.Host.Transport;
+using NetDM.Services;
+using NetRun.Content;
+using NetRun.Core;
+using NetRun.Observability;
+using NetRun.Runtime;
 
 var workingDirectory = Directory.GetCurrentDirectory();
 var projectDirectory = Directory.Exists(Path.Combine(workingDirectory, "wwwroot"))
@@ -30,8 +35,14 @@ else
     builder.WebHost.UseUrls($"http://127.0.0.1:{httpPort}");
 }
 var deployment = builder.Configuration.GetValue("NetDM:Deployment", false);
-NetDM.Host.Diagnostics.ShellPrograms.StateBudget = Math.Clamp(
-    builder.Configuration.GetValue("NetDM:ProgramStateBytes", NetDM.Host.Diagnostics.ShellPrograms.MaxStateBytes), 256, 65_536);
+// Gameplay content is composed once: every content service is an instance with its own state. The
+// composition root owns the configuration knobs and the telemetry sink, not the content itself.
+var programWrites = new StageTimer();
+var content = new GameplayContent(programWrites.Record);
+content.ShellPrograms.StateBudget = Math.Clamp(
+    builder.Configuration.GetValue("NetDM:ProgramStateBytes", ShellPrograms.MaxStateBytes), 256, 65_536);
+builder.Services.AddSingleton(content);
+builder.Services.AddSingleton(programWrites);
 builder.Services.AddSingleton<NetworkRuntime>();
 builder.Services.AddSingleton(_ => new PriorityWorkScheduler(new WorkSchedulerOptions(
     Workers: Math.Clamp(Environment.ProcessorCount / 2, 1, 8),
@@ -42,13 +53,22 @@ builder.Services.AddSingleton<IHostIpcModule, ResearchIpcModule>();
 builder.Services.AddSingleton<IHostIpcModule, NetworkLifeIpcModule>();
 builder.Services.AddSingleton<IHostIpcModule, NetRunIpcModule>();
 builder.Services.AddSingleton<HostIpcModuleRouter>();
-// Every registered feature also adds its service type to the Host delivery queue.
-builder.Services.AddSingleton<IHostServiceExtension, DiagnosticsHostService>();
-builder.Services.AddSingleton<IHostServiceExtension, QueryHostService>();
-builder.Services.AddSingleton<IHostServiceExtension, ShellHostService>();
+// Every registered feature also adds its service type to the Host delivery queue. The handlers are
+// instances of the gameplay content aggregate, so the transport never sees a static gameplay facade.
+builder.Services.AddSingleton<IHostServiceExtension>(provider => provider.GetRequiredService<GameplayContent>().Diagnostics);
+builder.Services.AddSingleton<IHostServiceExtension>(provider => provider.GetRequiredService<GameplayContent>().Query);
+builder.Services.AddSingleton<IHostServiceExtension>(provider => provider.GetRequiredService<GameplayContent>().Shell);
 builder.Services.AddSingleton<GameNetworkService>();
 builder.Services.AddHostedService(provider => provider.GetRequiredService<GameNetworkService>());
 // NETRUN owns the digital state of the round and ticks on the same quantum clock as the transport.
+// The domain runtime and the program scheduler share one clock but stay separate: the runtime has no
+// knowledge of programs, and the service advances the scheduler after each domain tick.
+builder.Services.AddSingleton<ISimulationClock>(provider =>
+    new QuantumClock(provider.GetRequiredService<GameNetworkService>()));
+builder.Services.AddSingleton(provider => new NetRunRuntime(provider.GetRequiredService<ISimulationClock>()));
+builder.Services.AddSingleton(provider => new ProgramScheduler(
+    provider.GetRequiredService<ISimulationClock>(), provider.GetRequiredService<NetRunRuntime>().Actions));
+builder.Services.AddSingleton<NetRunProjector>();
 builder.Services.AddSingleton<NetRunHostService>();
 builder.Services.AddHostedService(provider => provider.GetRequiredService<NetRunHostService>());
 builder.Services.AddSingleton<NetDM.Host.Research.ResearchHost>();

@@ -1,4 +1,5 @@
 using NetRun.Core;
+using NetRun.Runtime;
 using static NetRun.Tests.Harness;
 
 namespace NetRun.Tests;
@@ -76,6 +77,13 @@ internal static class ProgramSourceTests
         // A preset runs through the ordinary pipeline: the same rights, costs and limits as a hand-written one.
         var clock = new ManualSimulationClock();
         var runtime = new NetRunRuntime(clock);
+        var programs = new ProgramScheduler(clock, runtime.Actions);
+        void Tick()
+        {
+            runtime.Tick();
+            programs.Reap();
+            programs.Advance(clock.NowMilliseconds);
+        }
         var deck = runtime.RegisterHost(new HostDefinition("deck.1", HostClass.Cyberdeck,
             Compute: new ComputeComponent(100, 40), Memory: new MemoryComponent(4))).Host!;
         var actor = runtime.NewPrincipal();
@@ -84,20 +92,20 @@ internal static class ProgramSourceTests
         runtime.Authority.Grant(actor, deck.Id, CapabilityCategory.Discovery, null, 600_000, GrantSource.Granted, PrincipalId.None);
 
         var inspector = ProgramPresets.Find("Inspector")!;
-        var started = runtime.Programs.Start(actor, new ProgramDefinition(inspector.Name, deck.Id, inspector.Steps,
+        var started = programs.Start(actor, new ProgramDefinition(inspector.Name, deck.Id, inspector.Steps,
             inspector.InstructionBudget));
         Equal(ProgramStatus.Ok, started.Status, "an imported preset starts");
-        runtime.Tick();
-        var running = runtime.Programs.Peek(started.Process);
+        Tick();
+        var running = programs.Peek(started.Process);
         Check(running is null || running.LastOutcome is "committed" or "ok" or "accepted",
             $"the preset invoked the action as its owner: {running?.LastOutcome}");
 
         // The same text run by an owner without rights is refused by the pipeline, not by the importer.
         var stranger = runtime.NewPrincipal();
-        var denied = runtime.Programs.Start(stranger, new ProgramDefinition(inspector.Name, deck.Id, inspector.Steps,
+        var denied = programs.Start(stranger, new ProgramDefinition(inspector.Name, deck.Id, inspector.Steps,
             inspector.InstructionBudget));
-        runtime.Tick();
-        var refused = runtime.Programs.Peek(denied.Process);
+        Tick();
+        var refused = programs.Peek(denied.Process);
         Check(refused is null || refused.State == ProgramState.Faulted,
             "a program without rights stops instead of acting");
 

@@ -1,10 +1,9 @@
 using System.Globalization;
 using System.Text.Json;
 using NetDM.Core;
-using NetDM.Host.Transport;
 using NetDM.Services;
 
-namespace NetDM.Host.Diagnostics;
+namespace NetRun.Content;
 
 /// <summary>
 /// P13.5 · Hacking, stolen access and anonymity.
@@ -22,7 +21,7 @@ namespace NetDM.Host.Diagnostics;
 /// Everything is bounded: one challenge per operator, a small key ring, explicit cooldowns. Nothing here
 /// changes the authority model: rights still belong to the entry device and the service policies.
 /// </summary>
-public static partial class NetworkSpace
+public sealed partial class NetworkSpaceService
 {
     private const int HackCodeLength = 6, HackWindowMs = 15_000, HackCooldownMs = 20_000;
     private const int HackFailedCooldownMs = 45_000, HackKeyTtlMs = 10 * 60_000, MaxHackKeys = 8;
@@ -32,33 +31,33 @@ public static partial class NetworkSpace
 
     private sealed record StolenKey(string Node, string Label, string Service, long ExpiresAt);
 
-    private static readonly Dictionary<EndpointKey, HackChallenge> HackChallenges = [];
-    private static readonly Dictionary<EndpointKey, List<StolenKey>> StolenKeys = [];
-    private static readonly Dictionary<EndpointKey, long> MaskCooldowns = [];
+    private readonly Dictionary<EndpointKey, HackChallenge> HackChallenges = [];
+    private readonly Dictionary<EndpointKey, List<StolenKey>> StolenKeys = [];
+    private readonly Dictionary<EndpointKey, long> MaskCooldowns = [];
 
-    private static JsonElement Refusal(string status) => JsonSerializer.SerializeToElement(new { status });
+    private JsonElement Refusal(string status) => JsonSerializer.SerializeToElement(new { status });
 
-    private static void RegisterIntrusionCommands(Dictionary<string, SpaceCommand> commands)
+    private void RegisterIntrusionCommands(Dictionary<string, SpaceCommand> commands)
     {
-        commands.Add("hack_start", IntrusionReply(static (context, presence) =>
+        commands.Add("hack_start", IntrusionReply((context, presence) =>
             StartHack(context.Session, presence, context.Arguments, context.Now)));
-        commands.Add("hack_answer", IntrusionReply(static (context, presence) =>
+        commands.Add("hack_answer", IntrusionReply((context, presence) =>
             AnswerHack(presence, context.Arguments, context.Now)));
-        commands.Add("hack_keys", IntrusionReply(static (context, presence) => JsonSerializer.SerializeToElement(new
+        commands.Add("hack_keys", IntrusionReply((context, presence) => JsonSerializer.SerializeToElement(new
         {
             status = "ok", keys = KeysText(presence.Owner, context.Now), masked = presence.Masked
         })));
-        commands.Add("hack_use", IntrusionReply(static (context, presence) =>
+        commands.Add("hack_use", IntrusionReply((context, presence) =>
             UseKey(presence, context.Arguments, context.Now)));
-        commands.Add("mask", IntrusionReply(static (context, presence) =>
+        commands.Add("mask", IntrusionReply((context, presence) =>
             ToggleMask(presence, context.Arguments, context.Now)));
     }
 
-    private static SpaceCommand IntrusionReply(Func<CommandContext, Presence, JsonElement> handler) =>
+    private SpaceCommand IntrusionReply(Func<CommandContext, Presence, JsonElement> handler) =>
         Reply(context => Controlled(context.Game, context.Session, context.Request, context.Now, out var refusal) is { } presence
             ? handler(context, presence) : Refusal(refusal!));
 
-    private static JsonElement StartHack(GameNetworkService.Session session, Presence presence,
+    private JsonElement StartHack(IGameSession session, Presence presence,
         JsonElement arguments, long now)
     {
         if (!arguments.TryGetProperty("node", out var nodeValue) ||
@@ -87,7 +86,7 @@ public static partial class NetworkSpace
         });
     }
 
-    private static JsonElement AnswerHack(Presence presence, JsonElement arguments, long now)
+    private JsonElement AnswerHack(Presence presence, JsonElement arguments, long now)
     {
         if (!arguments.TryGetProperty("code", out var codeValue) || codeValue.ValueKind != JsonValueKind.String)
             return Refusal("invalid_request");
@@ -125,7 +124,7 @@ public static partial class NetworkSpace
         });
     }
 
-    private static JsonElement UseKey(Presence presence, JsonElement arguments, long now)
+    private JsonElement UseKey(Presence presence, JsonElement arguments, long now)
     {
         if (!arguments.TryGetProperty("node", out var nodeValue) || nodeValue.ValueKind is not (JsonValueKind.String or JsonValueKind.Number))
             return Refusal("invalid_request");
@@ -146,7 +145,7 @@ public static partial class NetworkSpace
         return JsonSerializer.SerializeToElement(new { status = "ok", node = key.Node, label = key.Label, purpose });
     }
 
-    private static JsonElement ToggleMask(Presence presence, JsonElement arguments, long now)
+    private JsonElement ToggleMask(Presence presence, JsonElement arguments, long now)
     {
         if (MaskCooldowns.TryGetValue(presence.Owner, out var next) && now < next)
             return JsonSerializer.SerializeToElement(new { status = "cooldown", retryIn = (next - now + 999) / 1000 });
@@ -157,7 +156,7 @@ public static partial class NetworkSpace
     }
 
     /// <summary>The key ring as a text list: "node|label|expiresAt" joined by semicolons.</summary>
-    private static string KeysText(EndpointKey owner, long now)
+    private string KeysText(EndpointKey owner, long now)
     {
         if (!StolenKeys.TryGetValue(owner, out var ring))
             return "";
@@ -166,7 +165,7 @@ public static partial class NetworkSpace
             ((entry.ExpiresAt - now + 999) / 1000).ToString(CultureInfo.InvariantCulture))));
     }
 
-    private static string RandomCode()
+    private string RandomCode()
     {
         const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
         Span<char> buffer = stackalloc char[HackCodeLength];

@@ -6,5 +6,8 @@
     <ProjectReference Include="../NetDM.Core/NetDM.Core.csproj" />
     <ProjectReference Include="../NetDM.Services/NetDM.Services.csproj" />
     <ProjectReference Include="../NetRun.Core/NetRun.Core.csproj" />
+    <ProjectReference Include="../NetRun.Runtime/NetRun.Runtime.csproj" />
+    <ProjectReference Include="../NetRun.Observability/NetRun.Observability.csproj" />
+    <ProjectReference Include="../NetRun.Content/NetRun.Content.csproj" />
   </ItemGroup>
 </Project>

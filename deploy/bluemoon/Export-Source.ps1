@@ -24,7 +24,8 @@ finally { [IO.File]::Delete($archive) }
 
 # Worktree inputs for Observe and its map hooks. Configuration comes from HEAD.
 $observeFiles = @('tgstation.dme', 'code/game/world.dm', 'code/game/area/areas.dm', 'code/controllers/subsystem/netdm_observe.dm',
-    'code/__DEFINES/netdm.dm', 'code/modules/netdm/netdm_bridge.dm', 'code/modules/netdm/apc_map.dm',
+    'code/__DEFINES/netdm.dm', 'code/modules/netdm/netdm_bridge.dm',
+    'code/modules/netdm/netdm_bridge_ops.g.dm', 'code/modules/netdm/apc_map.dm',
     'code/modules/netdm/netdm_node.dm', 'code/modules/netdm/topology_view.dm',
     'code/modules/netdm/camera_access.dm', 'code/game/machinery/computer/camera.dm', 'code/modules/atmospherics/machinery/airalarm.dm',
     'code/game/machinery/camera/camera.dm', 'code/modules/modular_computers/computers/item/pda.dm',

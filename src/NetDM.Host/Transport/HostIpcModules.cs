@@ -1,5 +1,6 @@
 using System.Text.Json;
 using NetDM.Host.Research;
+using NetRun.Content;
 
 namespace NetDM.Host.Transport;
 
@@ -67,7 +68,7 @@ internal sealed class ResearchIpcModule(ResearchHost research) : IHostIpcModule
     }
 }
 
-internal sealed class NetworkLifeIpcModule(GameNetworkService game) : IHostIpcModule
+internal sealed class NetworkLifeIpcModule(GameNetworkService game, GameplayContent content) : IHostIpcModule
 {
     public IReadOnlyCollection<string> Operations { get; } = ["network_life"];
     public bool RequiresNetworkReady => false;
@@ -76,7 +77,7 @@ internal sealed class NetworkLifeIpcModule(GameNetworkService game) : IHostIpcMo
     {
         if (payload is not { ValueKind: JsonValueKind.Object } body)
             return new(false, "invalid_request", null);
-        var (ok, error, result) = Diagnostics.NetworkSpace.Control(game, body);
+        var (ok, error, result) = content.NetworkSpace.Control(game, body);
         return new(ok, error, result);
     }
 }

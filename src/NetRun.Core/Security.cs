@@ -91,6 +91,14 @@ public sealed class CapabilityAuthority(ISimulationClock clock, CapabilityAuthor
     public int GrantCount => _grants.Count;
 
     /// <summary>
+    /// Raised for every grant that leaves the store while it is still live, with the grant as it was. The
+    /// domain uses it to close work an already-revoked right authorized: a revocation ordered before the
+    /// commit blocks that commit, and a command already in transit is no longer credited as a success
+    /// (SVC-003, AT-08). Expired grants are pruned without this event: expiry is checked by the fence.
+    /// </summary>
+    public event Action<CapabilityGrant>? Revoked;
+
+    /// <summary>
     /// Issues a grant. <paramref name="delegator"/> is the principal whose authority is copied; passing
     /// <see cref="PrincipalId.None"/> means the request came from the composition root (content setup).
     /// </summary>
@@ -136,7 +144,10 @@ public sealed class CapabilityAuthority(ISimulationClock clock, CapabilityAuthor
     /// <summary>Revokes exactly this grant. Any token still naming it fails its next recheck.</summary>
     public AuthorizationStatus Revoke(GrantId id)
     {
-        return _grants.Remove(id.Value) ? AuthorizationStatus.Revoked : AuthorizationStatus.UnknownGrant;
+        if (!_grants.Remove(id.Value, out var grant))
+            return AuthorizationStatus.UnknownGrant;
+        Revoked?.Invoke(grant);
+        return AuthorizationStatus.Revoked;
     }
 
     /// <summary>Revokes everything a subject holds, for example when its session ends.</summary>
@@ -149,6 +160,7 @@ public sealed class CapabilityAuthority(ISimulationClock clock, CapabilityAuthor
                 continue;
             _grants.Remove(id);
             revoked++;
+            Revoked?.Invoke(grant);
         }
         return revoked;
     }
@@ -163,6 +175,7 @@ public sealed class CapabilityAuthority(ISimulationClock clock, CapabilityAuthor
                 continue;
             _grants.Remove(id);
             revoked++;
+            Revoked?.Invoke(grant);
         }
         return revoked;
     }

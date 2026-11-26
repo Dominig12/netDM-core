@@ -1141,3 +1141,52 @@ NETRUN-тике, переполнение курсора планировщик�
 - Устаревшие документы фазы P0–P13 (≈605 КБ) перенесены в `docs/archive/`.
 - Фактический прогон после правок: build 0/0, smoke PASS, домен 574 PASS, `NETDM_IPC_PASS`,
   `NETDM_WORLD_PASS`, `tgui:tsc` exit 0, jest 11 suites / 111 tests PASS.
+
+## 40. Радикальный архитектурный проход (26.11.2026, ночь)
+
+- **Слои по §1 реализованы, а не запланированы** (ADR-0010): `NetRun.Runtime` (IR/планировщик),
+  `NetRun.Observability` (stateless `NetRunProjector` + `StageTimer`), `NetRun.Content` (игровые
+  фронтенды: `ShellCommandService`, `ShellPrograms`, `NetworkSpaceService`, `DiagnosticsContent`,
+  `QueryContent`, `GameplayContent`). `src/NetDM.Host/Diagnostics/**` удалён; `Host` — только
+  composition root. Цикл `Core ↔ Runtime` разорван: `NetRunRuntime` больше не знает о программах,
+  `NetRunHostService` координирует `Tick()` домена и `Reap()/Advance()` планировщика.
+- **Контент без статического состояния**: все сервисы — DI-singletons; контент видит только
+  `IGameNetwork`/`IGameSession` из `NetDM.Services/Contracts`, `GameNetworkService` их реализует,
+  `IHostServiceExtension` перенесён в транспортный слой. Поведение и JSON-формы сохранены.
+- **Единый IPC-контракт**: `contracts/ipc-1.1.json` — источник истины; `scripts/gen-ipc-contract.ps1`
+  детерминированно генерирует C#-константы (`IpcContract.g.cs`) и DM-обёртки операций для обеих
+  копий моста (`dm/netdm_bridge_ops.g.dm`, MOLOT `code/modules/netdm/netdm_bridge_ops.g.dm`).
+  Ручными остаются только handshake/pump/receipts. `-Check` в CI и `check-all` ловит расхождение;
+  `check-ipc-contract.ps1` теперь читает контракт: `IPC_CONTRACT_PASS operations=71 dm2host=65
+  host_ops=77 bridges=2`.
+- **Отзыв прав закрывает работу** (SVC-003, AT-08): `CapabilityAuthority.Revoked` сообщает домену,
+  `ActionPipeline.CancelRevoked` снимает подготовленные hold'ы и закрывает уже отправленные операции
+  как `Cancelled`, чтобы позднее подтверждение не считалось успехом. Покрыто тестом домена.
+- **UI-003: реальный слой пакетов**: `PacketDeliveryReceipt` несёт оба конца маршрута (`From`/`To`),
+  `RadioPacketTransport.RecentReceipts` отдаёт их Host'у, `NetRunProjector` фильтрует по видимым
+  узлам и отдаёт `panel.packets`, а карта NETRUN рисует короткоживущие точки по реальным квитанциям
+  (зелёная — доставлен, красная — нет). Ни один пакет не выдумывается.
+- **Карта игрока**: устаревшее знание больше не выдаётся за «нет питания» — отдельный список
+  `stale` и отдельный флаг; радиосвязи представлены как радиоспособность узла (флаг `RADIO`) и
+  реальные радио-плечи маршрута, а не выдуманные рёбра; вкладки окна скрываются, когда данных для
+  них нет (UI-001).
+
+### Проверка прохода
+
+```text
+dotnet build src/NetDM.Host -c Release                 0 предупреждений, 0 ошибок
+dotnet run --project tests/NetRun.Tests -c Release     584 утверждения PASS
+dotnet run --project tests/NetDM.SmokeTests -c Release PASS
+tests/host-ipc.ps1                                     NETDM_IPC_PASS
+scripts/test-byond-world.ps1                           NETDM_WORLD_PASS
+scripts/gen-ipc-contract.ps1 -Check                    IPC_CONTRACT_GEN_OK files=3
+scripts/check-ipc-contract.ps1 ... -GameRepository ... IPC_CONTRACT_PASS operations=71 dm2host=65 host_ops=77 bridges=2
+герметичная DM-сборка                                  UNIT_DMB_READY, 0/0
+cd tgui; tgui:tsc                                      exit 0
+cd tgui; jest Netdm|Netrun                             11 suites / 124 tests PASS
+```
+
+Замечание по проверке: первый прогон `test-byond-world` упал на известном плавающем сценарии
+переполнения нативного mailbox при переподключении (`sent=1046` вместо ~1050, resync по
+`native_mailbox_overflow`); повторный прогон — `NETDM_WORLD_PASS`. Это не регрессия
+сгенерированного моста, но сценарий остаётся флейки и требует отдельного разбора.

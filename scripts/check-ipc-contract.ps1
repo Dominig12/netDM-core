@@ -1,30 +1,23 @@
 param(
-    # Optional game checkout: when given, its vendored DM bridge (the one the game really uses) is checked
-    # against the same Host operation set. Without it only netDM-core's own dm/ copy is checked.
+    # Optional game checkout: when given, its vendored DM bridge, its generated operations file and the
+    # MOLOT copy of the contract are checked against the same Host operation set. Without it only
+    # netDM-core's own generated files and dm/ bridge are checked.
     [string] $GameRepository,
     # Print the full operation sets instead of only the verdict.
     [switch] $Verbose
 )
-# Fails when the DM side can send an IPC operation the C# Host does not accept, or when a prefix guard
-# (research_*, netrun_*) has no matching Host module. This is the manual contract check that the audits
-# asked for: three hand-written copies of the protocol drift silently otherwise.
+# Fails when contracts/ipc-1.1.json drifts from the Host it describes: a JSON dm2host operation with no
+# Host handler, a Host control-plane module operation missing from the contract, a hand-written copy of a
+# generated bridge proc, or a stale generated file. This is the contract truth check the audits asked for:
+# the generated files and the contract are the only op/proc lists, and this script is what proves it.
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$contractPath = Join-Path $root 'contracts/ipc-1.1.json'
+if (-not (Test-Path -LiteralPath $contractPath)) { throw "The IPC contract is missing: $contractPath" }
+$contract = Get-Content -LiteralPath $contractPath -Raw | ConvertFrom-Json
+$failures = [Collections.Generic.List[string]]::new()
 
 function Read-Text([string] $Path) { Get-Content -LiteralPath $Path -Raw }
-
-# ---- DM side: operations a bridge proc can put on the wire --------------------------------
-function Get-DmBridgeOps([string] $Path) {
-    $text = Read-Text $Path
-    $literal = [regex]::Matches($text, '"op"\s*=\s*"([a-z][a-z0-9_]*)"') |
-        ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
-    # Control planes send the operation as a variable; the guard in front of them is the real contract.
-    $prefixes = [regex]::Matches($text, 'copytext\(op,\s*1,\s*\d+\)\s*!=\s*"([a-z][a-z0-9_]*_)"') |
-        ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
-    $allowed = [regex]::Matches($text, 'op\s*!=\s*"([a-z][a-z0-9_]*)"') |
-        ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
-    [pscustomobject]@{ Path = $Path; Literal = @($literal); Prefixes = @($prefixes); Extras = @($allowed) }
-}
 
 # ---- C# side: operations the Host dispatch accepts ---------------------------------------
 function Get-HostOps([string] $Root) {
@@ -32,8 +25,8 @@ function Get-HostOps([string] $Root) {
     $accepted = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 
     # Top-level checks and the main op switch: every quoted lowercase token on an arm line or in an
-    # `request.Op == "..."` comparison. Errors quoted on the same line are accepted too; over-approximation
-    # can only hide a missing operation, never invent one for the DM side.
+    # `request.Op == "..."` comparison. Error codes quoted on the same line are accepted too;
+    # over-approximation can only hide a missing operation, never invent one for the DM side.
     foreach ($m in [regex]::Matches($service, 'request\.Op\s*==\s*"([a-z][a-z0-9_]*)"')) {
         $null = $accepted.Add($m.Groups[1].Value)
     }
@@ -43,67 +36,150 @@ function Get-HostOps([string] $Root) {
         [StringComparison]::Ordinal)
     if ($switchEnd -lt 0) { throw 'The Host op switch end was not found.' }
     $switchText = $service.Substring($switchStart, $switchEnd - $switchStart)
-    # Every arm literal, including continuation lines that carry no `=>` of their own. Error codes quoted
-    # in an arm are added too; an over-approximation can only hide a missing op, never invent one.
     foreach ($m in [regex]::Matches($switchText, '"([a-z][a-z0-9_]*)"')) { $null = $accepted.Add($m.Groups[1].Value) }
-    # Nested service switches (`case "publish":` and friends) and every case label in the file.
     foreach ($m in [regex]::Matches($service, 'case\s+"([a-z][a-z0-9_]*)"')) {
         $null = $accepted.Add($m.Groups[1].Value)
     }
-
     # Feature modules: their advertised operation lists are dispatch entries in staged mode.
-    $moduleFiles = @(
-        'src/NetDM.Host/Transport/HostIpcModules.cs',
-        'src/NetDM.Host/Transport/NetRunIpcModule.cs')
-    foreach ($file in $moduleFiles) {
-        $text = Read-Text (Join-Path $Root $file)
-        foreach ($block in [regex]::Matches($text, 'Operations\s*\{[^}]*\}\s*=\s*\[(.*?)\];', 'Singleline')) {
-            foreach ($m in [regex]::Matches($block.Groups[1].Value, '"([a-z][a-z0-9_]*)"')) {
-                $null = $accepted.Add($m.Groups[1].Value)
-            }
-        }
+    foreach ($operation in (Get-HostModuleOps $Root | ForEach-Object { $_.Operation })) {
+        $null = $accepted.Add($operation)
     }
     $accepted
 }
 
-$failures = [Collections.Generic.List[string]]::new()
-$hostOps = Get-HostOps $root
-
-$bridges = @(Get-DmBridgeOps (Join-Path $root 'dm/netdm_bridge.dm'))
-if ($GameRepository) {
-    $game = (Resolve-Path -LiteralPath $GameRepository).Path
-    $vendor = Join-Path $game 'code/modules/netdm/netdm_bridge.dm'
-    if (-not (Test-Path -LiteralPath $vendor)) { throw "The game bridge is missing: $vendor" }
-    $bridges += Get-DmBridgeOps $vendor
-}
-
-foreach ($bridge in $bridges) {
-    $name = $bridge.Path
-    $unknown = @($bridge.Literal | Where-Object { -not $hostOps.Contains($_) })
-    if ($unknown.Count) {
-        $failures.Add("$name sends operations the Host does not accept: $($unknown -join ', ')")
-    }
-    if ($bridge.Prefixes.Count) {
-        foreach ($prefix in $bridge.Prefixes) {
-            $matching = @($hostOps | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) })
-            if (-not $matching.Count) {
-                $failures.Add("$name uses the '$prefix' control plane, but the Host has no operation with that prefix.")
+# Feature modules advertise their commands; every advertised name is a dispatch entry in staged mode.
+function Get-HostModuleOps([string] $Root) {
+    $moduleFiles = @(Get-ChildItem -LiteralPath (Join-Path $Root 'src') -Recurse -File -Filter *.cs |
+        Where-Object { $_.FullName -notmatch '[\\/](bin|obj)[\\/]' } |
+        Where-Object { (Read-Text $_.FullName) -match ':\s*IHostIpcModule\b' })
+    if (-not $moduleFiles.Count) { throw 'No IHostIpcModule implementation was found in src.' }
+    foreach ($file in $moduleFiles) {
+        $text = Read-Text $file.FullName
+        foreach ($block in [regex]::Matches($text, 'Operations\s*(?:\{[^}]*\}\s*=\s*|=>\s*)\[(.*?)\];', 'Singleline')) {
+            foreach ($m in [regex]::Matches($block.Groups[1].Value, '"([a-z][a-z0-9_]*)"')) {
+                [pscustomobject]@{ Operation = $m.Groups[1].Value; Module = $file.BaseName }
             }
         }
     }
-    $extras = @($bridge.Extras | Where-Object { -not $hostOps.Contains($_) })
-    if ($extras.Count) {
-        $failures.Add("$name names operations the Host does not accept: $($extras -join ', ')")
+}
+
+# The hand-written bridge may only define the transport core, never a generated operation proc.
+function Get-DefinedProcs([string] $Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { throw "The DM bridge is missing: $Path" }
+    foreach ($m in [regex]::Matches((Read-Text $Path), '(?m)^\s*/datum/netdm_bridge[^\r\n]*/proc/([a-z][a-z0-9_]*)\s*\(')) {
+        $m.Groups[1].Value
     }
-    if ($Verbose) {
-        Write-Host "DM $name"
-        Write-Host "  literal: $($bridge.Literal -join ', ')"
-        Write-Host "  prefixes: $($bridge.Prefixes -join ', ')"
-        Write-Host "  extras: $($bridge.Extras -join ', ')"
+}
+
+$dm2host = @($contract.operations | Where-Object { $_.direction -eq 'dm2host' })
+$host2dm = @($contract.operations | Where-Object { $_.direction -eq 'host2dm' })
+$contractNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+foreach ($op in @($contract.operations)) { $null = $contractNames.Add($op.name) }
+
+# ---- 1. The generated files are a pure function of the contract ---------------------------
+$generator = Join-Path $PSScriptRoot 'gen-ipc-contract.ps1'
+try {
+    if ($GameRepository) { & $generator -Check -GameRepository $GameRepository }
+    else { & $generator -Check }
+}
+catch {
+    $failures.Add("generated files are stale or missing: $($_.Exception.Message)")
+}
+
+# ---- 2. Every dm2host operation in the contract has a Host handler ------------------------
+$hostOps = Get-HostOps $root
+foreach ($op in $dm2host) {
+    if (-not $hostOps.Contains($op.name)) {
+        $failures.Add("contract operation '$($op.name)' has no Host handler (PipeHostedService dispatch or an IHostIpcModule).")
+    }
+}
+
+# ---- 3. Every Host control-plane module operation is in the contract (no silent drift) ----
+$moduleOps = @(Get-HostModuleOps $root)
+foreach ($entry in ($moduleOps | Sort-Object Operation -Unique)) {
+    if (-not $contractNames.Contains($entry.Operation)) {
+        $failures.Add("$($entry.Module) advertises '$($entry.Operation)' but contracts/ipc-1.1.json does not list it.")
+    }
+}
+foreach ($owner in $contract.moduleOwners.PSObject.Properties) {
+    foreach ($operation in @($owner.Value.operations)) {
+        if (-not $contractNames.Contains($operation)) {
+            $failures.Add("moduleOwners.$($owner.Name) names '$operation' that the contract does not list.")
+        }
+        if (-not $hostOps.Contains($operation)) {
+            $failures.Add("moduleOwners.$($owner.Name) names '$operation' that the Host does not accept.")
+        }
+    }
+}
+foreach ($op in $dm2host) {
+    if (-not $op.wiredIn -or -not $op.dmProc) {
+        $failures.Add("contract operation '$($op.name)' needs wiredIn and dmProc.")
+    }
+}
+
+# ---- 4. Generated procs are not redefined by hand in the bridges -------------------------
+function Get-GeneratedProcs([string] $Copy) {
+    $procs = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($op in $dm2host) {
+        if (@($op.copies) -contains $Copy -and $op.wiredIn -ne 'once') { $null = $procs.Add($op.dmProc) }
+    }
+    foreach ($alias in @($contract.procAliases)) {
+        if (@($alias.copies) -contains $Copy) { $null = $procs.Add($alias.dmProc) }
+    }
+    $procs
+}
+
+$bridges = @([pscustomobject]@{
+        Copy = 'core'
+        Path = Join-Path $root 'dm/netdm_bridge.dm'
+        Ops = Join-Path $root 'dm/netdm_bridge_ops.g.dm'
+    })
+if ($GameRepository) {
+    $game = (Resolve-Path -LiteralPath $GameRepository).Path
+    $bridges += [pscustomobject]@{
+        Copy = 'molot'
+        Path = Join-Path $game 'code/modules/netdm/netdm_bridge.dm'
+        Ops = Join-Path $game 'code/modules/netdm/netdm_bridge_ops.g.dm'
+    }
+}
+foreach ($bridge in $bridges) {
+    $generated = Get-GeneratedProcs $bridge.Copy
+    foreach ($proc in @(Get-DefinedProcs $bridge.Path)) {
+        if ($generated.Contains($proc)) {
+            $failures.Add("$(Split-Path $bridge.Path -Leaf) hand-defines generated proc '$proc'; operation procs belong in the generated file.")
+        }
+    }
+    if (-not (Test-Path -LiteralPath $bridge.Ops)) {
+        $failures.Add("generated operations file is missing: $($bridge.Ops)")
+    }
+    # The few operations the hand-written core still frames itself (hello, packet_receipts) must be contract members.
+    foreach ($m in [regex]::Matches((Read-Text $bridge.Path), '"op"\s*=\s*"([a-z][a-z0-9_]*)"')) {
+        $literal = $m.Groups[1].Value
+        if (-not @($dm2host | Where-Object { $_.name -eq $literal }).Count) {
+            $failures.Add("$(Split-Path $bridge.Path -Leaf) sends operation '$literal' that contracts/ipc-1.1.json does not list.")
+        }
+    }
+}
+
+# ---- 5. Cross-check the contract's own shape --------------------------------------------
+foreach ($op in $dm2host) {
+    $copies = @($op.copies)
+    if ($copies.Count -eq 0 -or @($copies | Where-Object { $_ -notin @('core', 'molot') }).Count) {
+        $failures.Add("contract operation '$($op.name)' needs copies from core|molot.")
     }
 }
 
 if ($Verbose) {
+    Write-Host 'Contract dm2host operations:'
+    foreach ($op in $dm2host) {
+        Write-Host ("  {0} -> {1} ({2}; copies={3})" -f $op.dmProc, $op.name, $op.wiredIn, (@($op.copies) -join ','))
+    }
+    Write-Host 'Contract host2dm replies:'
+    foreach ($op in $host2dm) { Write-Host ("  {0} <- {1}" -f (@($op.repliesTo) -join '|'), $op.name) }
+    Write-Host 'Modules:'
+    foreach ($entry in ($moduleOps | Sort-Object Operation)) {
+        Write-Host ("  {0}: {1}" -f $entry.Module, $entry.Operation)
+    }
     Write-Host "Host accepted operations: $((@($hostOps) | Sort-Object) -join ', ')"
 }
 
@@ -112,4 +188,5 @@ if ($failures.Count) {
     $failures | ForEach-Object { Write-Host "  - $_" }
     exit 1
 }
-Write-Host ("IPC_CONTRACT_PASS bridges={0} host_ops={1}" -f $bridges.Count, @($hostOps).Count)
+Write-Host ("IPC_CONTRACT_PASS operations={0} dm2host={1} host_ops={2} bridges={3}" -f
+    @($contract.operations).Count, $dm2host.Count, @($hostOps).Count, $bridges.Count)

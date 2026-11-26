@@ -129,6 +129,37 @@ internal static class RemoteActionTests
             GrantSource.Granted, PrincipalId.None);
         Equal(ActionStatus.InvalidState, runtime.Actions.Execute(Request(actor, deck.Id, bare.Id, "rt-door-2"), doorAction).Status,
             "a host without the service is refused before anything is sent");
+
+        // A revocation closes the work its right authorized: a dispatched command is no longer a success,
+        // and a prepared operation loses its hold (SVC-003, AT-08).
+        clock.Advance(1_000);
+        var revocable = runtime.Actions.Execute(Request(actor, deck.Id, door.Id, "rt-rev-1"), action);
+        Equal(ActionStatus.Accepted, revocable.Status, "the operation to be revoked is dispatched");
+        var extraGrant = runtime.Authority.Grant(actor, door.Id, CapabilityCategory.Control, null, 120_000,
+            GrantSource.Granted, PrincipalId.None);
+        Check(extraGrant.Allowed, "a grant is issued for the revocation test");
+        Equal(AuthorizationStatus.Revoked, runtime.Authority.Revoke(extraGrant.Token.Grant),
+            "the grant is revoked");
+        Equal(ActionStatus.Cancelled, runtime.Actions.Operation(revocable.OperationId)!.Status,
+            "a dispatched command under a revoked right is cancelled");
+        Equal(ActionStatus.InvalidState,
+            runtime.Actions.Complete(revocable.OperationId, ActionStatus.Committed).Status,
+            "its late confirmation is not credited as a success");
+
+        // The prepared half of the same rule: the hold returns and the operation never commits.
+        clock.Advance(1_000);
+        runtime.Authority.Grant(actor, door.Id, CapabilityCategory.Control, "machine.door", 120_000,
+            GrantSource.Granted, PrincipalId.None);
+        var held = runtime.Actions.Prepare(Request(actor, deck.Id, door.Id, "rt-rev-2"), action);
+        Check(held.Succeeded, "a prepared operation is held before the revocation");
+        var heldBuffer = runtime.Resources.Snapshot(deck.Id)!.BufferMilliCu;
+        var revokingGrant = runtime.Authority.Grant(actor, door.Id, CapabilityCategory.Control, null, 120_000,
+            GrantSource.Granted, PrincipalId.None);
+        runtime.Authority.Revoke(revokingGrant.Token.Grant);
+        Equal(ActionStatus.Cancelled, runtime.Actions.Operation(held.OperationId)!.Status,
+            "the prepared operation is cancelled by the revocation");
+        Check(runtime.Resources.Snapshot(deck.Id)!.BufferMilliCu >= heldBuffer,
+            "the cancelled operation released its hold");
     }
 
     private static ActionRequest Request(PrincipalId actor, HostId executionHost, HostId targetHost, string key) =>

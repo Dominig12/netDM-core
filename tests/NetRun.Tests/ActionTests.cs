@@ -133,16 +133,18 @@ internal static class ActionTests
             runtime.Actions.Execute(Request(actor, deck.Id, door.Id, "prepared-2"), doorAction).Status,
             "a cancelled operation did not start the cooldown");
 
-        // A revocation ordered before commit stops the commit (fencing).
+        // A revocation cancels a prepared operation at once: its holds return and a late commit is not a
+        // state transition any more (SVC-003, AT-08).
         clock.Advance(2_000);
         var fenced = runtime.Actions.Prepare(Request(actor, deck.Id, door.Id, "fenced-1"), doorAction);
         Check(fenced.Succeeded, "the operation to be fenced is prepared");
         runtime.Authority.Revoke(control.Token.Grant);
         runtime.Authority.Revoke(broadControl.Token.Grant);
-        var fencedOutcome = runtime.Actions.Commit(fenced.Prepared!);
-        Equal(ActionStatus.Forbidden, fencedOutcome.Status, "the commit is refused after revocation");
         Equal(ActionStatus.Cancelled, runtime.Actions.Operation(fenced.OperationId)!.Status,
-            "the fenced operation ends as cancelled, not as committed");
+            "the revocation cancels the prepared operation before its commit");
+        var fencedOutcome = runtime.Actions.Commit(fenced.Prepared!);
+        Equal(ActionStatus.InvalidState, fencedOutcome.Status,
+            "a late commit of the revoked operation changes nothing");
 
         // Prepare windows expire on game time and return capacity.
         runtime.Authority.Grant(actor, door.Id, CapabilityCategory.Control, "machine.door", 60_000,

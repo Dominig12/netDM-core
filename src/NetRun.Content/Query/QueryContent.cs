@@ -4,10 +4,9 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using NetDM.Core;
-using NetDM.Host.Transport;
 using NetDM.Services;
 
-namespace NetDM.Host.Diagnostics;
+namespace NetRun.Content;
 
 /// <summary>
 /// network.query (§14.5, P10): bounded typed queries a network device answers once the request reached
@@ -15,9 +14,10 @@ namespace NetDM.Host.Diagnostics;
 /// reaches over the network now. A service the asker may not discover, and one the device cannot reach,
 /// are both simply absent: a query never tells that something hidden or cut off exists.
 /// </summary>
-public static class QueryHost
+public sealed class QueryContent : IHostServiceExtension
 {
-    public const string ServiceType = "network.query";
+    public const string Type = "network.query";
+    public string ServiceType => Type;
     public const int DefaultLimit = 8, MaxLimit = 16;
     /// <summary>Directory entries examined for one page, reachable or not.</summary>
     public const int ScanBudget = 64;
@@ -27,8 +27,10 @@ public static class QueryHost
     private const long CursorLifetimeMs = 60_000;
     private static readonly byte[] CursorKey = RandomNumberGenerator.GetBytes(32);
 
-    internal static JsonElement Answer(GameNetworkService.Session session, HostCommand command)
+    public JsonElement Answer(IGameNetwork game, HostCommand command, out Action? onAccepted)
     {
+        onAccepted = null;
+        var session = game.CaptureSession();
         using var arguments = JsonDocument.Parse(command.Arguments);
         var args = arguments.RootElement;
         if (command.Command is "schema" or "state")
@@ -132,7 +134,7 @@ public static class QueryHost
         };
     }
 
-    private static JsonElement Services(GameNetworkService.Session session, HostCommand command, string? type, int limit, string? cursor,
+    private static JsonElement Services(IGameSession session, HostCommand command, string? type, int limit, string? cursor,
         Filter filter)
     {
         if ((type is not null && !ServiceNames.IsValid(type)) || (filter.Prefix is not null && !ServiceNames.IsValid(filter.Prefix)))
@@ -233,10 +235,10 @@ public static class QueryHost
     /// the device's own (what its endpoint may discover), and the default subscribe policy admits only its
     /// domain, so a watcher learns of nothing it could not list itself.
     /// </summary>
-    public static DiagnosticsHost.Watch DirectoryWatch() => new(ServiceType, DirectoryState, MaxWatched,
-        game => new DiagnosticsHost.WatchIndex(game.Snapshot.Version, game.Services.DirectoryRevision, game.Wiring));
+    public DiagnosticsContent.Watch DirectoryWatch() => new(Type, DirectoryState, MaxWatched,
+        game => new DiagnosticsContent.WatchIndex(game.Snapshot.Version, game.Services.DirectoryRevision, game.Wiring));
 
-    private static JsonElement DirectoryState(GameNetworkService game, WatchedService service)
+    private static JsonElement DirectoryState(IGameNetwork game, WatchedService service)
     {
         var slice = game.Services.QueryDirectory(service.Owner, null, null, WatchScanBudget);
         if (slice is null)

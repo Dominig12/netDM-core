@@ -87,6 +87,5 @@ internal static class ExternalWorldTests
             Equal(LifeStatus.Ok, created.Status, $"template {template} generates");
             Check(created.Site!.Hosts >= 8, $"template {template} has a meaningful size");
         }
-        _ = runtime.Programs;
     }
 }

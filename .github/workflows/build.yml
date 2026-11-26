@@ -18,6 +18,9 @@ jobs:
         run: dotnet run --project tests/NetDM.SmokeTests --configuration Release
       - name: NETRUN domain tests
         run: dotnet run --project tests/NetRun.Tests --configuration Release
+      - name: Generated IPC contract is current
+        shell: pwsh
+        run: pwsh -File scripts/gen-ipc-contract.ps1 -Check
       - name: IPC contract truth check
         shell: pwsh
         run: ./scripts/check-ipc-contract.ps1
@@ -51,6 +54,9 @@ jobs:
         run: dotnet run --project tests/NetDM.SmokeTests --configuration Release
       - name: NETRUN domain correctness
         run: dotnet run --project tests/NetRun.Tests --configuration Release
+      - name: Generated IPC contract is current
+        shell: pwsh
+        run: pwsh -File scripts/gen-ipc-contract.ps1 -Check
       - name: IPC contract truth check
         shell: pwsh
         run: ./scripts/check-ipc-contract.ps1
@@ -67,6 +73,7 @@ jobs:
           path: |
             native/byond/build/Release/netdm_byond.dll
             dm/netdm_bridge.dm
+            dm/netdm_bridge_ops.g.dm
             docs/byond-bridge.md
           if-no-files-found: error
           retention-days: 14

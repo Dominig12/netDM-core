@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>NetRun.Observability</RootNamespace>
+    <AssemblyName>NetRun.Observability</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../NetRun.Core/NetRun.Core.csproj" />
+    <ProjectReference Include="../NetRun.Runtime/NetRun.Runtime.csproj" />
+  </ItemGroup>
+
+</Project>

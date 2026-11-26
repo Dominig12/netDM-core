@@ -4,6 +4,8 @@ using System.Text.Json;
 using NetDM.Core;
 using NetDM.Services;
 using NetRun.Core;
+using NetRun.Observability;
+using NetRun.Runtime;
 
 namespace NetDM.Host.Transport;
 
@@ -15,14 +17,9 @@ namespace NetDM.Host.Transport;
 /// </summary>
 internal sealed partial class NetRunHostService :  BackgroundService, INetRunTransport, IHopDistance, IRoutePlanner, IAgentNetwork
 {
-    /// <summary>NETRUN reads the same monotonic quantum clock as the transport, in milliseconds.</summary>
-    private sealed class QuantumClock(GameNetworkService game) : ISimulationClock
-    {
-        public long NowMilliseconds => game.CurrentTick * 100;
-    }
-
     private readonly NetRunRuntime _runtime;
-    private readonly ISimulationClock _clock;
+    private readonly ProgramScheduler _programs;
+    private readonly NetRunProjector _projector;
     private readonly GameNetworkService _game;
     private readonly ILogger<NetRunHostService> _log;
     private readonly Dictionary<string, PrincipalId> _principals = new(StringComparer.Ordinal);
@@ -33,14 +30,19 @@ internal sealed partial class NetRunHostService :  BackgroundService, INetRunTra
 
     // Lock order: this gate, then the transport session gate, then the service runtime gate. Nothing in
     // the transport knows about NETRUN, so the order cannot be reversed.
-    public NetRunHostService(GameNetworkService game, ILogger<NetRunHostService> log)
+    public NetRunHostService(GameNetworkService game, ILogger<NetRunHostService> log, NetRunRuntime runtime,
+        ProgramScheduler programs, NetRunProjector projector)
     {
         ArgumentNullException.ThrowIfNull(game);
         ArgumentNullException.ThrowIfNull(log);
+        ArgumentNullException.ThrowIfNull(runtime);
+        ArgumentNullException.ThrowIfNull(programs);
+        ArgumentNullException.ThrowIfNull(projector);
         _game = game;
         _log = log;
-        _clock = new QuantumClock(game);
-        _runtime = new NetRunRuntime(_clock);
+        _runtime = runtime;
+        _programs = programs;
+        _projector = projector;
         _runtime.Actions.AttachTransport(this);
         _runtime.Actions.AttachRange(this);
         _runtime.AttachRoutePlanner(this);
@@ -63,7 +65,13 @@ internal sealed partial class NetRunHostService :  BackgroundService, INetRunTra
                 {
                     try
                     {
+                        // Domain first, then programs over the committed state. Reap before advance (the order the
+                        // domain used to run them in): programs finished last quantum leave the table now, while
+                        // what this advance completes or faults stays observable for one quantum.
                         _runtime.Tick();
+                        var now = _runtime.NowMilliseconds;
+                        _programs.Reap();
+                        _programs.Advance(now);
                         Interlocked.Increment(ref _ticks);
                     }
                     catch (Exception failure)
@@ -110,7 +118,14 @@ internal sealed partial class NetRunHostService :  BackgroundService, INetRunTra
     public HostResult DestroyHost(HostId id, HostGeneration generation)
     {
         lock (_gate)
-            return _runtime.DestroyHost(id, generation);
+        {
+            var result = _runtime.DestroyHost(id, generation);
+            // Program execution is a separate executor: the domain no longer knows about programs, so the
+            // service cancels the programs of a destroyed host itself (their launchpad is gone).
+            if (result.Status == HostStatus.Ok)
+                _programs.CancelHost(id);
+            return result;
+        }
     }
 
     public HostResult SetLifecycle(HostId id, HostGeneration generation, bool powered, bool operational)
@@ -230,7 +245,7 @@ internal sealed partial class NetRunHostService :  BackgroundService, INetRunTra
             if (!confirm)
                 return (ProgramStatus.InvalidDefinition, "confirmation_required", ProcessId.None, name, digest);
             var definition = new ProgramDefinition(name, executionHost, source.Steps, source.InstructionBudget);
-            var started = _runtime.Programs.Start(principal, definition);
+            var started = _programs.Start(principal, definition);
             return (started.Status, started.Reason, started.Process,
                 started.Status == ProgramStatus.Ok ? name : null, digest);
         }
@@ -241,13 +256,13 @@ internal sealed partial class NetRunHostService :  BackgroundService, INetRunTra
     {
         lock (_gate)
         {
-            var snapshot = _runtime.Programs.Peek(process);
+            var snapshot = _programs.Peek(process);
             if (snapshot is null)
                 return ProgramStatus.UnknownProgram;
             var principal = PrincipalLocked(principalName);
             if (snapshot.Owner != principal)
                 return ProgramStatus.NotRunning;
-            return _runtime.Programs.Cancel(process).Status;
+            return _programs.Cancel(process).Status;
         }
     }
 
@@ -349,21 +364,7 @@ internal sealed partial class NetRunHostService :  BackgroundService, INetRunTra
     public NetRunStateView State(int hostLimit)
     {
         lock (_gate)
-        {
-            var hosts = _runtime.Hosts.All(hostLimit);
-            var views = new HostStateView[hosts.Length];
-            for (var i = 0; i < hosts.Length; i++)
-            {
-                var host = hosts[i];
-                var resources = _runtime.Resources.Snapshot(host.Id);
-                views[i] = new HostStateView(host.Id.Value, host.Generation.Value, host.Name, host.Class.ToString(),
-                    host.Powered, host.Operational, host.Compute?.CapacityCu ?? 0, host.Compute?.RateCuPerSecond ?? 0,
-                    resources?.BufferCu ?? 0, resources?.MemoryHeld ?? 0, host.Memory?.Slots ?? 0,
-                    _runtime.Effects.On(host.Id, 8).Length, _runtime.Alerts.Level(host.Id).ToString());
-            }
-            return new NetRunStateView(_runtime.NowMilliseconds, TickCount, views,
-                _runtime.Actions.ActionCount, _runtime.Actions.OperationCount);
-        }
+            return _projector.State(_runtime, TickCount, hostLimit);
     }
 
     // ---- Digital lives (§13): the round''s identities are allocated here, not by the client -------------------
@@ -524,19 +525,3 @@ internal sealed partial class NetRunHostService :  BackgroundService, INetRunTra
         return created;
     }
 }
-
-/// <summary>One host as an observer may see it. A name appears only when the identity was established.</summary>
-internal sealed record ObservationView(
-    ulong Host, string Name, ulong Node, string HostClass, string Level, int Confidence, long AgeMs, bool Stale,
-    bool Available, double BufferCu, int Effects, bool Identified,
-    // The host's own alert level (§9.3), so a known host shows whether it is on guard.
-    string Alert);
-
-internal sealed record HostStateView(
-    ulong Host, ulong Generation, string Name, string HostClass, bool Powered, bool Operational,
-    int ComputeCapacity, int ComputeRate, double BufferCu, int MemoryHeld, int MemorySlots, int Effects,
-    // The host's own alert level (§9.3): Normal, Suspicious, Alert, Hostile or Lockdown.
-    string Alert);
-
-internal sealed record NetRunStateView(
-    long NowMilliseconds, long Ticks, HostStateView[] Hosts, int Actions, int Operations);

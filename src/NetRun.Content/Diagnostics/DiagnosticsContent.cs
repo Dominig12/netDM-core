@@ -1,10 +1,9 @@
 using System.Globalization;
 using System.Text.Json;
 using NetDM.Core;
-using NetDM.Host.Transport;
 using NetDM.Services;
 
-namespace NetDM.Host.Diagnostics;
+namespace NetRun.Content;
 
 /// <summary>
 /// network.diagnostics (§7.6, §14.1). A network device offers the service; the Host answers on its
@@ -12,12 +11,14 @@ namespace NetDM.Host.Diagnostics;
 /// server's commands. The device reports its own ports and one bounded trace from itself. It holds no
 /// state: every answer is read from the published world at the moment the command arrived.
 /// </summary>
-public static class DiagnosticsHost
+public sealed class DiagnosticsContent : IHostServiceExtension
 {
-    public const string ServiceType = "network.diagnostics";
+    public const string Type = "network.diagnostics";
+    public string ServiceType => Type;
 
-    public static JsonElement Answer(GameNetworkService game, HostCommand command)
+    public JsonElement Answer(IGameNetwork game, HostCommand command, out Action? onAccepted)
     {
+        onAccepted = null;
         var world = game.Snapshot;
         var node = game.Services.ProviderNode(command.Instance);
         using var arguments = JsonDocument.Parse(command.Arguments);
@@ -73,11 +74,11 @@ public static class DiagnosticsHost
         public bool Same(WatchIndex other) => Version == other.Version && Revision == other.Revision && ReferenceEquals(Report, other.Report);
     }
 
-    public sealed class Watch(string serviceType, Func<GameNetworkService, WatchedService, JsonElement> state, int maxWatched,
-        Func<GameNetworkService, WatchIndex> index)
+    public sealed class Watch(string serviceType, Func<IGameNetwork, WatchedService, JsonElement> state, int maxWatched,
+        Func<IGameNetwork, WatchIndex> index)
     {
         /// <summary>The watch of network.diagnostics: each watched device's own ports, read from the world and its wiring.</summary>
-        public static Watch Links() => new(ServiceType,
+        public static Watch Links() => new(Type,
             (game, service) => LinkState(NetworkDiagnostics.LinkState(game.Snapshot, game.Wiring, service.Node)), MaxWatched,
             game => new WatchIndex(game.Snapshot.Version, 0, game.Wiring));
 
@@ -99,7 +100,7 @@ public static class DiagnosticsHost
         public bool Due { get; private set; }
         public int LastWatched { get; private set; }
 
-        public int Publish(GameNetworkService game)
+        public int Publish(IGameNetwork game)
         {
             var now = Environment.TickCount64;
             Due = now >= _next;

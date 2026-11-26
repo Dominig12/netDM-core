@@ -1,6 +1,6 @@
 using System.Diagnostics;
 
-namespace NetDM.Host.Diagnostics;
+namespace NetRun.Observability;
 
 /// <summary>
 /// Durations of one background stage (P10 budgets): every run is counted, the last

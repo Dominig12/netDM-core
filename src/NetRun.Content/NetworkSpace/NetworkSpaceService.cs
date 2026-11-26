@@ -3,11 +3,10 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using NetDM.Core;
-using NetDM.Host.Transport;
 using NetDM.Services;
 using NetDM.Services.Shell;
 
-namespace NetDM.Host.Diagnostics;
+namespace NetRun.Content;
 
 /// <summary>
 /// P12.1 · what an operator knows of the network (docs/network-space-design.ru.md, decisions Р2, Р3, Р5).
@@ -18,7 +17,7 @@ namespace NetDM.Host.Diagnostics;
 /// operator last scanned from breaks. Knowledge lives in the Host for the round and is read as pages of
 /// changes after a revision. All calls come from the one loop that answers Host commands.
 /// </summary>
-public static partial class NetworkSpace
+public sealed partial class NetworkSpaceService
 {
     public const int DefaultRadius = 3, MaxRadius = 8, MaxScanNodes = 256, ScanEveryMs = 10_000, FreshMs = 60_000;
     public const int MaxOperators = 64, MaxNodes = 512, MaxLinks = 1024, MaxServices = 512, MaxRemovals = 256;
@@ -44,8 +43,8 @@ public static partial class NetworkSpace
         public Guid Stream;
     }
 
-    private static readonly Dictionary<EndpointKey, Knowledge> Operators = [];
-    private static long _revision;
+    private readonly Dictionary<EndpointKey, Knowledge> Operators = [];
+    private long _revision;
 
     // ---- P12.2 · presence (decisions Р1, Р6) ---------------------------------------------------------
     //
@@ -61,10 +60,10 @@ public static partial class NetworkSpace
     private const int ChatInboxSize = 8, ChatLifetimeMs = 120_000, ChatSendEveryMs = 1200;
     /// <summary>P13: the shared channel every active operator may listen to and speak on.</summary>
     private const int ChannelSize = 32;
-    private static readonly JsonSerializerOptions ChatJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+    private readonly JsonSerializerOptions ChatJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     private sealed record ChatMessage(string Id, EndpointKey Owner, string Sender, string Text, long SentAt);
-    private static readonly Queue<ChatMessage> Channel = [];
+    private readonly Queue<ChatMessage> Channel = [];
     // The network-life runtime owns the shared-channel chat cadence.
 
     private sealed class ChatVisit
@@ -108,13 +107,13 @@ public static partial class NetworkSpace
         public bool Intruded;
     }
 
-    private static readonly Dictionary<EndpointKey, Presence> Presences = [];
-    private static int _nextPresence;
-    private static long _nextPresencePass, _actSerial;
-    private static Guid _presenceStream;
+    private readonly Dictionary<EndpointKey, Presence> Presences = [];
+    private int _nextPresence;
+    private long _nextPresencePass, _actSerial;
+    private Guid _presenceStream;
 
     /// <summary>The presence pass: endpoints, power and the operator's absence decide its state (Р6).</summary>
-    public static void Tick(GameNetworkService game)
+    public void Tick(IGameNetwork game)
     {
         var now = Environment.TickCount64;
         // Network life keeps its own cadence and is off unless the server opted in.
@@ -143,7 +142,7 @@ public static partial class NetworkSpace
             Settle(session, power, presence, now);
     }
 
-    private static void Settle(GameNetworkService.Session session, (SharedMediumSnapshot World, WiringReport Wiring)? power, Presence presence,
+    private void Settle(IGameSession session, (SharedMediumSnapshot World, WiringReport Wiring)? power, Presence presence,
         long now)
     {
         if (presence.Moving && !Travel(session, presence, now))
@@ -194,7 +193,7 @@ public static partial class NetworkSpace
     /// that left, sends the presence back to its source if the source is still there; otherwise it is lost. On
     /// arrival the target becomes its host with the next generation. False while it is still on its way.
     /// </summary>
-    private static bool Travel(GameNetworkService.Session session, Presence presence, long now)
+    private bool Travel(IGameSession session, Presence presence, long now)
     {
         var holds = RouteHolds(session, presence);
         if (holds && now < presence.ArriveAt)
@@ -223,7 +222,7 @@ public static partial class NetworkSpace
         return false;
     }
 
-    private static bool RouteHolds(GameNetworkService.Session session, Presence presence)
+    private bool RouteHolds(IGameSession session, Presence presence)
     {
         var world = session.Medium.Snapshot;
         if (presence.RouteStream != session.Packets.ReceiptStreamId ||
@@ -257,9 +256,9 @@ public static partial class NetworkSpace
         return true;
     }
 
-    private static bool Knows(Knowledge knowledge, NodeId node) => knowledge.Items.ContainsKey($"n|{Id(node)}");
+    private bool Knows(Knowledge knowledge, NodeId node) => knowledge.Items.ContainsKey($"n|{Id(node)}");
 
-    private static (string Nodes, string RadioLegs, bool Limited) VisibleRoute(Knowledge knowledge,
+    private (string Nodes, string RadioLegs, bool Limited) VisibleRoute(Knowledge knowledge,
         IReadOnlyList<(NodeId Node, bool Radio)> path)
     {
         var nodes = new List<string>();
@@ -285,7 +284,7 @@ public static partial class NetworkSpace
     /// <c>move {to}</c> (Р4): the presence leaves its host for another device's shell that the operator may
     /// see and call, over a route that exists now. It is on its way for one second per hop, at most 15 s.
     /// </summary>
-    private static JsonElement Move(CommandContext context, bool preview)
+    private JsonElement Move(CommandContext context, bool preview)
     {
         var (game, session, command, arguments, now) = context;
         var to = arguments.GetProperty("to").GetString() ?? "";
@@ -299,11 +298,11 @@ public static partial class NetworkSpace
         }
         if (!ServiceNames.IsValid(to) || to == presence.Instance)
             return Refusal("invalid_argument", presence);
-        if (session.Services.DiscoverableProvider(presence.Owner, to) is not { ServiceType: ShellHost.ServiceType } target ||
+        if (session.Services.DiscoverableProvider(presence.Owner, to) is not { ServiceType: ShellCommandService.Type } target ||
             session.Services.ResidentCommandNode(presence.Owner, target.Provider, to) is null)
             return Refusal("forbidden", presence);
         var world = session.Medium.Snapshot;
-        var route = SharedMediumNetwork.Route(world, presence.Node, target.Node, QueryHost.ReachBudget, out _);
+        var route = SharedMediumNetwork.Route(world, presence.Node, target.Node, QueryContent.ReachBudget, out _);
         if (route is null)
             return Refusal("unreachable", presence);
         if (Presences.Values.Count(other => !other.Ended && (other.Moving ? other.ToInstance : other.Instance) == to) >= MaxPresencesPerHost)
@@ -335,14 +334,14 @@ public static partial class NetworkSpace
         return JsonSerializer.SerializeToElement(Describe("moving", presence));
     }
 
-    private static void Suspend(Presence presence, string reason)
+    private void Suspend(Presence presence, string reason)
     {
         presence.Chat = null;
         presence.State = "suspended";
         presence.Reason = reason;
     }
 
-    private static void End(Presence presence, string reason)
+    private void End(Presence presence, string reason)
     {
         presence.Chat = null;
         presence.Moving = false;
@@ -351,7 +350,7 @@ public static partial class NetworkSpace
         presence.Reason = reason;
     }
 
-    private static Dictionary<string, object> Describe(string status, Presence? presence)
+    private Dictionary<string, object> Describe(string status, Presence? presence)
     {
         if (presence is null)
             return new Dictionary<string, object> { ["status"] = status };
@@ -389,7 +388,7 @@ public static partial class NetworkSpace
         return result;
     }
 
-    private static JsonElement ReadPresence(CommandContext context)
+    private JsonElement ReadPresence(CommandContext context)
     {
         var (game, session, command, arguments, now) = context;
         var presence = Presences.GetValueOrDefault(command.InitiatorKey);
@@ -402,7 +401,7 @@ public static partial class NetworkSpace
         return JsonSerializer.SerializeToElement(snapshot);
     }
 
-    private static JsonElement EnterPresence(CommandContext context)
+    private JsonElement EnterPresence(CommandContext context)
     {
         var (game, session, command, _, now) = context;
         if (Presences.GetValueOrDefault(command.InitiatorKey) is { Ended: false } existing)
@@ -433,7 +432,7 @@ public static partial class NetworkSpace
         return JsonSerializer.SerializeToElement(Describe("entered", presence));
     }
 
-    private static JsonElement DetachPresence(CommandContext context)
+    private JsonElement DetachPresence(CommandContext context)
     {
         var (game, session, command, _, now) = context;
         var presence = Presences.GetValueOrDefault(command.InitiatorKey);
@@ -450,7 +449,7 @@ public static partial class NetworkSpace
         return JsonSerializer.SerializeToElement(Describe("suspended", presence));
     }
 
-    private static JsonElement AbortMove(CommandContext context)
+    private JsonElement AbortMove(CommandContext context)
     {
         var (game, session, command, _, now) = context;
         var presence = Presences.GetValueOrDefault(command.InitiatorKey);
@@ -469,7 +468,7 @@ public static partial class NetworkSpace
         return JsonSerializer.SerializeToElement(Describe("cancelled", presence));
     }
 
-    private static JsonElement LeavePresence(CommandContext context)
+    private JsonElement LeavePresence(CommandContext context)
     {
         var presence = Presences.GetValueOrDefault(context.Request.InitiatorKey);
         if (presence is null || presence.Ended)
@@ -479,7 +478,7 @@ public static partial class NetworkSpace
     }
 
     /// <summary>Live counts on already known nodes. A private shell never discloses its occupants.</summary>
-    private static string OtherPresences(GameNetworkService.Session session, HostCommand command, Presence? own,
+    private string OtherPresences(IGameSession session, HostCommand command, Presence? own,
         (SharedMediumSnapshot World, WiringReport Wiring) state)
     {
         var stream = session.Packets.ReceiptStreamId;
@@ -509,16 +508,16 @@ public static partial class NetworkSpace
         if (counts.Count == 0)
             return "";
 
-        var reached = SharedMediumNetwork.ReachAll(state.World, origin, counts.Keys.ToHashSet(), QueryHost.ReachBudget, out _);
+        var reached = SharedMediumNetwork.ReachAll(state.World, origin, counts.Keys.ToHashSet(), QueryContent.ReachBudget, out _);
         return string.Join(",", reached.Keys.OrderBy(node => node.Value)
             .Select(node => $"{Id(node)}|{counts[node].ToString(CultureInfo.InvariantCulture)}"));
     }
 
-    private static bool CanControlFrom(SharedMediumSnapshot world, NodeId entry, NodeId host) => entry == host ||
-        NetworkDiagnostics.Trace(world, entry, host, QueryHost.ReachBudget).State == NetworkDiagnostics.Reachable;
+    private bool CanControlFrom(SharedMediumSnapshot world, NodeId entry, NodeId host) => entry == host ||
+        NetworkDiagnostics.Trace(world, entry, host, QueryContent.ReachBudget).State == NetworkDiagnostics.Reachable;
 
     /// <summary>P13.6: the wire ids of the nodes this operator has learned; used by the shell's `nodes` and completion.</summary>
-    internal static IReadOnlyList<string> KnownNodeIds(EndpointKey owner, Guid stream, int max)
+    internal IReadOnlyList<string> KnownNodeIds(EndpointKey owner, Guid stream, int max)
     {
         var knowledge = KnowledgeOf(owner, stream, Environment.TickCount64);
         if (knowledge is null || max <= 0)
@@ -527,12 +526,12 @@ public static partial class NetworkSpace
             .Select(key => key[2..]).Take(max).ToArray();
     }
 
-    private static JsonElement ReadChat(CommandContext context, out Action? applied) => Chat(context, read: true, out applied);
+    private JsonElement ReadChat(CommandContext context, out Action? applied) => Chat(context, read: true, out applied);
 
-    private static JsonElement SendChat(CommandContext context, out Action? applied) => Chat(context, read: false, out applied);
+    private JsonElement SendChat(CommandContext context, out Action? applied) => Chat(context, read: false, out applied);
 
     /// <summary>A presence can read its own inbox and speak only during its current visit to the node.</summary>
-    private static JsonElement Chat(CommandContext context, bool read, out Action? applied)
+    private JsonElement Chat(CommandContext context, bool read, out Action? applied)
     {
         applied = null;
         static JsonElement Refuse(string status) => JsonSerializer.SerializeToElement(new { status });
@@ -592,7 +591,7 @@ public static partial class NetworkSpace
     }
 
     /// <summary>Only the residents at publication time get a copy. Joining a node opens an empty inbox.</summary>
-    private static void DeliverChat(GameNetworkService game, GameNetworkService.Session session, Presence sender, ChatVisit visit,
+    private void DeliverChat(IGameNetwork game, IGameSession session, Presence sender, ChatVisit visit,
         NodeId entry, ChatMessage message)
     {
         if (game.CapturePowerState(session) is not { } power)
@@ -620,7 +619,7 @@ public static partial class NetworkSpace
         }
     }
 
-    private static string ChatSnapshot(Presence presence, ChatVisit visit, long now)
+    private string ChatSnapshot(Presence presence, ChatVisit visit, long now)
     {
         var rows = new List<string>(visit.Inbox.Count);
         var chars = 2;
@@ -650,7 +649,7 @@ public static partial class NetworkSpace
     /// The active presence the operator controls from the answering device, or why there is none: it must
     /// be active, and the network must carry the operator's control from that device to the host.
     /// </summary>
-    private static Presence? Controlled(GameNetworkService game, GameNetworkService.Session session, HostCommand command, long now,
+    private Presence? Controlled(IGameNetwork game, IGameSession session, HostCommand command, long now,
         out string? refusal)
     {
         refusal = null;
@@ -674,22 +673,23 @@ public static partial class NetworkSpace
     }
 
     /// <summary><c>act {line}</c>: the line runs at the presence's host, with the operator's rights.</summary>
-    private static JsonElement Act(CommandContext context)
+    private JsonElement Act(CommandContext context)
     {
         var (game, session, command, arguments, now) = context;
         if (Controlled(game, session, command, now, out var refusal) is not { } presence)
             return JsonSerializer.SerializeToElement(new { status = refusal, count = 0, fuel = 0, rows = "", error = refusal!.Replace('_', ' ') });
-        var scope = new ShellHost.Scope(presence.Owner, presence.Instance, presence.Node, null, ActionKey(presence),
+        var scope = new ShellCommandService.Scope(presence.Owner, presence.Instance, presence.Node, null, ActionKey(presence),
             presence.Owner == presence.Provider ? presence.Provider : null, InvocationHost: presence.Provider);
-        var result = NetShell.Run(arguments.GetProperty("line").GetString() ?? "", new ShellHost.Source(game, session, scope),
-            ShellHost.ProgramLimits, new ShellHost.Sink(session, scope));
-        return ShellHost.Output(result);
+        var result = NetShell.Run(arguments.GetProperty("line").GetString() ?? "",
+            new ShellCommandService.Source(game, session, scope, this, context.Shell.Programs.List),
+            ShellCommandService.ProgramLimits, new ShellCommandService.Sink(session, scope));
+        return ShellCommandService.Output(result);
     }
 
-    private static string ActionKey(Presence presence) =>
+    private string ActionKey(Presence presence) =>
         $"pr.{_presenceStream:N}.{presence.Id.ToString(CultureInfo.InvariantCulture)}.{(++_actSerial).ToString(CultureInfo.InvariantCulture)}";
 
-    private static JsonElement AlarmCommand(CommandContext context, bool read)
+    private JsonElement AlarmCommand(CommandContext context, bool read)
     {
         var (game, session, command, arguments, now) = context;
         if (Controlled(game, session, command, now, out var refusal) is not { } presence)
@@ -704,31 +704,31 @@ public static partial class NetworkSpace
             ? session.Services.InvokeFrom(presence.Owner, presence.Provider, presence.Instance, presence.Node, instance, verb,
                 ActionKey(presence), payload, 50, PacketTrafficClass.Interactive)
             : new InvokeResult(ServiceStatus.UnknownService, null);
-        var rows = ShellHost.Format([ShellHost.Record(("instance", instance),
+        var rows = ShellCommandService.Format([ShellCommandService.Record(("instance", instance),
             ("status", invocation.Status == ServiceStatus.Ok ? "sent" : ServiceNames.Code(invocation.Status)),
             ("operation", invocation.Operation?.OperationId.ToString(CultureInfo.InvariantCulture) ?? ""), ("origin", Id(presence.Node)))]);
         return JsonSerializer.SerializeToElement(new { status = "ok", count = 1, fuel = 0, rows });
     }
 
-    private static void RegisterSpaceCommands(Dictionary<string, SpaceCommand> commands)
+    private void RegisterSpaceCommands(Dictionary<string, SpaceCommand> commands)
     {
         commands.Add("presence", Reply(ReadPresence));
         commands.Add("enter", Reply(EnterPresence));
         commands.Add("detach", Reply(DetachPresence));
         commands.Add("leave", Reply(LeavePresence));
         commands.Add("abort_move", Reply(AbortMove));
-        commands.Add("move", Reply(static context => Move(context, preview: false)));
-        commands.Add("preview_move", Reply(static context => Move(context, preview: true)));
+        commands.Add("move", Reply(context => Move(context, preview: false)));
+        commands.Add("preview_move", Reply(context => Move(context, preview: true)));
         commands.Add("act", Reply(Act));
         commands.Add("scan", Reply(ScanKnowledge));
         commands.Add("knowledge", Reply(ReadKnowledge));
-        commands.Add("poll_alarm", Reply(static context => AlarmCommand(context, read: true)));
-        commands.Add("alarm_action", Reply(static context => AlarmCommand(context, read: false)));
+        commands.Add("poll_alarm", Reply(context => AlarmCommand(context, read: true)));
+        commands.Add("alarm_action", Reply(context => AlarmCommand(context, read: false)));
         commands.Add("chat_read", ReadChat);
         commands.Add("chat_send", SendChat);
     }
 
-    private static JsonElement ScanKnowledge(CommandContext context)
+    private JsonElement ScanKnowledge(CommandContext context)
     {
         var (game, session, command, arguments, now) = context;
         var knowledge = KnowledgeOf(command.InitiatorKey, session.Packets.ReceiptStreamId, now);
@@ -737,7 +737,7 @@ public static partial class NetworkSpace
         return Scan(game, session, command, knowledge, radius, now);
     }
 
-    private static JsonElement ReadKnowledge(CommandContext context)
+    private JsonElement ReadKnowledge(CommandContext context)
     {
         var (game, session, command, arguments, now) = context;
         var knowledge = KnowledgeOf(command.InitiatorKey, session.Packets.ReceiptStreamId, now);
@@ -747,7 +747,7 @@ public static partial class NetworkSpace
         return Read(game, session, knowledge, after, pageSize, now);
     }
 
-    private static Knowledge KnowledgeOf(EndpointKey operatorKey, Guid stream, long now)
+    private Knowledge KnowledgeOf(EndpointKey operatorKey, Guid stream, long now)
     {
         if (!Operators.TryGetValue(operatorKey, out var knowledge))
         {
@@ -766,7 +766,7 @@ public static partial class NetworkSpace
     /// cable ports, the links of service devices to them, and the services the operator may discover there.
     /// At most once in <see cref="ScanEveryMs"/> per operator.
     /// </summary>
-    private static JsonElement Scan(GameNetworkService game, GameNetworkService.Session session, HostCommand command, Knowledge knowledge,
+    private JsonElement Scan(IGameNetwork game, IGameSession session, HostCommand command, Knowledge knowledge,
         int radius, long now)
     {
         // With a presence the operator scans from where it stands; without one, from the answering device.
@@ -802,7 +802,11 @@ public static partial class NetworkSpace
             if (!nodes.TryGetValue(id, out var node) || node.Position is not { } at)
                 return;
             var role = node.CanForward ? "relay" : "device";
-            Upsert(knowledge, seen, $"n|{Id(id)}", $"n|{Id(id)}|{role}|{at.X}|{at.Y}|{at.Z}", 'n', id, id, now);
+            // A device with a radio profile has a radio interface. Whether a radio link works right now is
+            // not static (it depends on cells and airtime), so it is reported by the route preview only.
+            var radio = world.Devices.ContainsKey(id) ? 1 : 0;
+            Upsert(knowledge, seen, $"n|{Id(id)}", $"n|{Id(id)}|{role}|{at.X}|{at.Y}|{at.Z}|{radio}",
+                'n', id, id, now);
         }
         void Link(NodeId a, NodeId b, string state)
         {
@@ -851,7 +855,7 @@ public static partial class NetworkSpace
     }
 
     /// <summary>The operator's knowledge changed after <paramref name="since"/>, oldest change first.</summary>
-    private static JsonElement Read(GameNetworkService game, GameNetworkService.Session session, Knowledge knowledge, long since, int limit,
+    private JsonElement Read(IGameNetwork game, IGameSession session, Knowledge knowledge, long since, int limit,
         long now)
     {
         CheckRoutes(game, session, knowledge, force: false);
@@ -882,14 +886,14 @@ public static partial class NetworkSpace
     }
 
     /// <summary>"…|age|fresh" or "…|age|stale": the age in seconds since the item was last confirmed.</summary>
-    private static string Line(Item item, long now)
+    private string Line(Item item, long now)
     {
         var age = Math.Max(0, (now - item.ConfirmedAt) / 1000);
         var fresh = !item.Broken && now - item.ConfirmedAt < FreshMs;
         return $"{item.Text}|{age.ToString(CultureInfo.InvariantCulture)}|{(fresh ? "fresh" : "stale")}";
     }
 
-    private static void Upsert(Knowledge knowledge, HashSet<string> seen, string key, string text, char kind, NodeId first, NodeId second,
+    private void Upsert(Knowledge knowledge, HashSet<string> seen, string key, string text, char kind, NodeId first, NodeId second,
         long now)
     {
         if (!seen.Add(key))
@@ -903,7 +907,7 @@ public static partial class NetworkSpace
         item.ConfirmedAt = now;
     }
 
-    private static void Break(Item item)
+    private void Break(Item item)
     {
         item.Broken = true;
         item.Revision = ++_revision;
@@ -913,7 +917,7 @@ public static partial class NetworkSpace
     /// Р3: what the operator holds as fresh and the device it last scanned from no longer reaches is stale at
     /// once. One bounded search, only when the world or its wiring changed since the last check.
     /// </summary>
-    private static void CheckRoutes(GameNetworkService game, GameNetworkService.Session session, Knowledge knowledge, bool force)
+    private void CheckRoutes(IGameNetwork game, IGameSession session, Knowledge knowledge, bool force)
     {
         var world = session.Medium.Snapshot;
         var wiring = game.Wiring;
@@ -926,7 +930,7 @@ public static partial class NetworkSpace
         if (live.Length == 0)
             return;
         var targets = live.SelectMany(item => new[] { item.First, item.Second }).Where(node => node != host).ToHashSet();
-        var reached = SharedMediumNetwork.ReachAll(world, host, targets, QueryHost.ReachBudget, out var exhausted);
+        var reached = SharedMediumNetwork.ReachAll(world, host, targets, QueryContent.ReachBudget, out var exhausted);
         if (exhausted)
             return; // A search that ran out proves nothing about what it did not reach.
         bool Reached(NodeId node) => node == host || reached.ContainsKey(node);
@@ -936,7 +940,7 @@ public static partial class NetworkSpace
     }
 
     /// <summary>Over its bounds, an operator forgets the oldest stale items first; a reader is told what went.</summary>
-    private static void Trim(Knowledge knowledge)
+    private void Trim(Knowledge knowledge)
     {
         foreach (var (kind, max) in new[] { ('n', MaxNodes), ('l', MaxLinks), ('s', MaxServices) })
         {
@@ -957,9 +961,9 @@ public static partial class NetworkSpace
         }
     }
 
-    private static string Id(NodeId node) => node.Value.ToString(CultureInfo.InvariantCulture);
+    private string Id(NodeId node) => node.Value.ToString(CultureInfo.InvariantCulture);
     /// <summary>P13: a channel message is visible to every active operator; the ring is bounded and pruned.</summary>
-    private static void DeliverChannel(GameNetworkService game, GameNetworkService.Session session, Presence sender, ChatMessage message)
+    private void DeliverChannel(IGameNetwork game, IGameSession session, Presence sender, ChatMessage message)
     {
         if (game.CapturePowerState(session) is not { } power)
             return;
@@ -971,14 +975,14 @@ public static partial class NetworkSpace
         EnqueueChannel(message);
     }
 
-    private static void EnqueueChannel(ChatMessage message)
+    private void EnqueueChannel(ChatMessage message)
     {
         Channel.Enqueue(message);
         while (Channel.Count > ChannelSize)
             Channel.Dequeue();
     }
 
-    private static void PruneChannel(long now)
+    private void PruneChannel(long now)
     {
         while (Channel.Count > 0 && now - Channel.Peek().SentAt >= ChatLifetimeMs)
             Channel.Dequeue();
@@ -986,7 +990,7 @@ public static partial class NetworkSpace
             Channel.Dequeue();
     }
 
-    private static string ChannelSnapshot(Presence presence, long now)
+    private string ChannelSnapshot(Presence presence, long now)
     {
         var rows = new List<string>(Channel.Count);
         foreach (var message in Channel.Reverse())

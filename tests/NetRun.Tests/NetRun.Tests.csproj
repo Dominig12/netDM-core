@@ -1,4 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
-  <ItemGroup><ProjectReference Include="../../src/NetRun.Core/NetRun.Core.csproj" /></ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/NetRun.Core/NetRun.Core.csproj" />
+    <ProjectReference Include="../../src/NetRun.Runtime/NetRun.Runtime.csproj" />
+  </ItemGroup>
 </Project>
