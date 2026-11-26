@@ -223,12 +223,6 @@
         return null
     return request(list("op" = op, "payload" = payload))
 
-/// P8 Shadow: analytic reach of a radio transmission (radio_reach); it changes nothing in the Host.
-/datum/netdm_bridge/v1/staged/proc/radio(op, list/payload)
-    if(op != "radio_reach" || !islist(payload))
-        return null
-    return request(list("op" = op, "payload" = payload))
-
 /datum/netdm_bridge/proc/game_add_node(node_id, x, y, z = 0)
     return request(list("op" = "game_add_node", "a" = node_id, "x" = x, "y" = y, "z" = z))
 

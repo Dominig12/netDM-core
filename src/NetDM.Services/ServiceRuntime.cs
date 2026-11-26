@@ -944,6 +944,22 @@ public sealed class ServiceRuntime
     }
 
     /// <summary>
+    /// Advances time-driven service state without a client request. Inbox deadlines and scan retention must
+    /// expire even when DM stops polling: otherwise a stalled client keeps every delivery slot occupied and
+    /// the core answers <c>Busy</c> forever, while AT-32 and SVC-002 expect bounded waits and a visible
+    /// resync instead of a quiet wedge (BRIDGE-001). Called by the Host's own background loop.
+    /// </summary>
+    public void Advance()
+    {
+        lock (_gate)
+        {
+            ExpireInbox();
+            ExpireScans();
+            ExpireTransientOperations();
+        }
+    }
+
+    /// <summary>
     /// Drops scan records whose retention window passed. A repeated scan key is idempotent only inside that
     /// window; afterwards it is a new scan, so the memo cannot accumulate for the lifetime of the round.
     /// </summary>

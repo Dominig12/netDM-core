@@ -392,13 +392,13 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
         if (result is not { } presence)
             return new HostIpcResult(false, "invalid_request", null);
         var snapshot = presence.Presence ?? netrun.PresenceOf(identity);
-        return new HostIpcResult(presence.Succeeded, presence.Succeeded ? null : presence.Status.ToString().ToLowerInvariant(),
+        return new HostIpcResult(presence.Succeeded, presence.Succeeded ? null : StatusCode(presence.Status),
             new
             {
-                status = presence.Status.ToString().ToLowerInvariant(),
+                status = StatusCode(presence.Status),
                 identity = identity.Value,
                 host = snapshot?.Host.Value ?? 0,
-                state = snapshot?.State.ToString().ToLowerInvariant() ?? "absent",
+                state = snapshot is null ? "absent" : StatusCode(snapshot.State),
                 destination = snapshot?.Destination.Value ?? 0,
                 hops = snapshot?.Hops ?? 0,
                 arriveAt = snapshot?.ArriveAtMilliseconds ?? 0,
@@ -542,8 +542,7 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
                         (ulong)Clamp(Integer(body, "control"), 0, int.MaxValue, 0), Text(body, "reason"));
                     return LifeOutcome(identity, result);
                 }
-                if (action == "backups")
-                    return new HostIpcResult(true, null, new { status = "ok", backups = Array.Empty<object>() });
+                // `backups` is answered above; the duplicate branch that used to be here was unreachable.
                 if (action is "restore" or "restore_backup")
                 {
                     if (Integer(body, "host") is not { } host || host <= 0)
@@ -575,7 +574,7 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
         generation = result.Core?.HostGeneration.Value ?? 0,
         control = result.Core?.ControlGeneration ?? 0,
         integrity = result.Core?.Integrity ?? 0,
-        state = result.Core?.State.ToString().ToLowerInvariant() ?? string.Empty,
+        state = result.Core is { } core ? StatusCode(core.State) : string.Empty,
         migrating = result.Core?.Migrating ?? false,
         destination = result.Core?.MigrationDestination.Value ?? 0,
         reason = result.Reason
@@ -587,20 +586,12 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
         return new HostIpcResult(true, null, netrun.State(limit));
     }
 
-    /// <summary>Wire spelling of a status: the same snake_case the transport uses for its own codes.</summary>
-    private static string StatusCode<T>(T status) where T : struct, Enum
-    {
-        var name = status.ToString();
-        Span<char> buffer = stackalloc char[name.Length + 8];
-        var length = 0;
-        for (var i = 0; i < name.Length; i++)
-        {
-            if (char.IsUpper(name[i]) && i > 0 && char.IsLower(name[i - 1]))
-                buffer[length++] = '_';
-            buffer[length++] = char.ToLowerInvariant(name[i]);
-        }
-        return new string(buffer[..length]);
-    }
+    /// <summary>
+    /// Wire spelling of a status: the same snake_case the transport uses for its own codes. One codec only,
+    /// so a NETRUN status and a service status can never be spelled two different ways on the wire.
+    /// </summary>
+    private static string StatusCode<T>(T status) where T : struct, Enum =>
+        NetDM.Services.ServiceNames.Code(status);
 
     private static bool TryHostRef(JsonElement body, out HostId id, out HostGeneration generation)
     {

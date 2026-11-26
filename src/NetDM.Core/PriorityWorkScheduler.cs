@@ -200,7 +200,9 @@ public sealed class PriorityWorkScheduler : IAsyncDisposable
             {
                 for (var i = 0; i < WeightedOrder.Length; i++)
                 {
-                    var bucket = WeightedOrder[_cursor++ % WeightedOrder.Length];
+                    // The cursor is unsigned arithmetic so it can wrap for as long as the Host runs:
+                    // a plain int would go negative after 2^31 picks and index out of range (P1-8).
+                    var bucket = WeightedOrder[(int)((uint)_cursor++ % (uint)WeightedOrder.Length)];
                     if (_queues[bucket].Count == 0) continue;
                     queued = true;
                     // The lane is asked before the item leaves its queue: a worker never parks with work
@@ -232,12 +234,6 @@ public sealed class PriorityWorkScheduler : IAsyncDisposable
                 continue;
             }
 
-            if (item.Cancellation.IsCancellationRequested)
-            {
-                item.Cancel();
-                Interlocked.Increment(ref _cancelled);
-                continue;
-            }
             if (item.Cancellation.IsCancellationRequested)
             {
                 item.Cancel();

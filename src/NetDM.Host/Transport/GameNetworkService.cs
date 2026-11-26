@@ -501,6 +501,7 @@ public sealed class GameNetworkService : IHostedService, IAsyncDisposable
     private async Task RunReroutesAsync(CancellationToken ct)
     {
         var jobs = new List<Task>(2);
+        var nextAdvance = 0L;
         try
         {
             while (!ct.IsCancellationRequested)
@@ -514,6 +515,14 @@ public sealed class GameNetworkService : IHostedService, IAsyncDisposable
                 var session = Current;
                 // Service replies created inside transport callbacks start here.
                 DrainSubmissions(session);
+                // Deadlines and scan retention expire on the owner's clock, not on the client's next poll:
+                // a DM that stops polling must not wedge the delivery slots (SVC-002, AT-32).
+                var now = Environment.TickCount64;
+                if (now >= nextAdvance)
+                {
+                    session.Services.Advance();
+                    nextAdvance = now + 100;
+                }
                 while (jobs.Count < 2 && session.Packets.TryTakeReroute(out var ticket))
                 {
                     if (_scheduler.TrySchedule(token => session.Medium.Route(ticket.Source,

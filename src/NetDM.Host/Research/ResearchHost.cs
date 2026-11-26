@@ -428,6 +428,12 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
     public static readonly TimeSpan TransferTtl = TimeSpan.FromSeconds(60);
     private const int SyncBatchRecords = 50;
     private long _nextExpiry;
+    /// <summary>
+    /// Serializes the two loops' access to the gameplay statics (<c>ShellPrograms</c>, <c>NetworkSpace</c>).
+    /// They are plain dictionaries with a single-writer contract (ARCH-003); without this lock a command
+    /// answer and a program tick could mutate them at the same time.
+    /// </summary>
+    private readonly object _gameplayGate = new();
 
         /// <summary>
         /// Two independent loops on the same cadence: answering commands and publishing watch state on one, running
@@ -446,17 +452,20 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
             {
                 try
                 {
-                    TakeReset();
-                    var started = System.Diagnostics.Stopwatch.GetTimestamp();
-                    _commandsTimer.Record(started, AnswerCommands() > 0);
-                    ExpireTransfers();
-                    RecoverStorage();
-                    started = System.Diagnostics.Stopwatch.GetTimestamp();
-                    _diagnosticsWatch.Publish(game);
-                    _linksTimer.Record(started, _diagnosticsWatch.Due && _diagnosticsWatch.LastWatched > 0);
-                    started = System.Diagnostics.Stopwatch.GetTimestamp();
-                    _directoryWatch.Publish(game);
-                    _directoryTimer.Record(started, _directoryWatch.Due && _directoryWatch.LastWatched > 0);
+                    lock (_gameplayGate)
+                    {
+                        TakeReset();
+                        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                        _commandsTimer.Record(started, AnswerCommands() > 0);
+                        ExpireTransfers();
+                        RecoverStorage();
+                        started = System.Diagnostics.Stopwatch.GetTimestamp();
+                        _diagnosticsWatch.Publish(game);
+                        _linksTimer.Record(started, _diagnosticsWatch.Due && _diagnosticsWatch.LastWatched > 0);
+                        started = System.Diagnostics.Stopwatch.GetTimestamp();
+                        _directoryWatch.Publish(game);
+                        _directoryTimer.Record(started, _directoryWatch.Due && _directoryWatch.LastWatched > 0);
+                    }
                 }
                 catch (Exception exception)
                 {
@@ -472,11 +481,14 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
             {
                 try
                 {
-                    TakeReset();
-                    var started = System.Diagnostics.Stopwatch.GetTimestamp();
-                    Diagnostics.ShellPrograms.Tick(game);
-                    Diagnostics.NetworkSpace.Tick(game);
-                    _programsTimer.Record(started, Diagnostics.ShellPrograms.Due && Diagnostics.ShellPrograms.Count > 0);
+                    lock (_gameplayGate)
+                    {
+                        TakeReset();
+                        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                        Diagnostics.ShellPrograms.Tick(game);
+                        Diagnostics.NetworkSpace.Tick(game);
+                        _programsTimer.Record(started, Diagnostics.ShellPrograms.Due && Diagnostics.ShellPrograms.Count > 0);
+                    }
                 }
                 catch (Exception exception)
                 {

@@ -2152,7 +2152,7 @@ stop
     $travelling = Invoke-Next @{ op = 'netrun_presence'; payload = @{ action = 'move'; identity = $lifeId; destination = $lifeServerId } }
     Assert-True (($travelling.ok -and $travelling.result.state -ceq 'traveling' -and $travelling.result.hops -gt 0) -or (-not $travelling.ok -and $travelling.result.reason -ceq 'no_route')) "a move plans a route or says why not: $($travelling | ConvertTo-Json -Compress -Depth 4)"
     $aborted = Invoke-Next @{ op = 'netrun_presence'; payload = @{ action = 'abort'; identity = $lifeId } }
-    Assert-True (($aborted.ok -and $aborted.result.state -ceq 'idle' -and $aborted.result.host -eq $lifeDeckId) -or (-not $aborted.ok -and $aborted.result.status -ceq 'nottraveling')) "the presence is grounded after the attempt: $($aborted | ConvertTo-Json -Compress -Depth 4)"
+    Assert-True (($aborted.ok -and $aborted.result.state -ceq 'idle' -and $aborted.result.host -eq $lifeDeckId) -or (-not $aborted.ok -and $aborted.result.status -ceq 'not_traveling')) "the presence is grounded after the attempt: $($aborted | ConvertTo-Json -Compress -Depth 4)"
     $backup = Invoke-Next @{ op = 'netrun_life'; payload = @{ action = 'backup'; identity = $lifeId; host = $lifeServerId } }
     Assert-True ($backup.ok -and $backup.result.backup -gt 0) 'a backup is stored on a host with storage'
     $listed = Invoke-Next @{ op = 'netrun_life'; payload = @{ action = 'backups'; identity = $lifeId } }

@@ -24,17 +24,21 @@ internal sealed class NetRunHostService :  BackgroundService, INetRunTransport, 
     private readonly NetRunRuntime _runtime;
     private readonly ISimulationClock _clock;
     private readonly GameNetworkService _game;
+    private readonly ILogger<NetRunHostService> _log;
     private readonly Dictionary<string, PrincipalId> _principals = new(StringComparer.Ordinal);
     private readonly Dictionary<ulong, EndpointKey> _endpoints = [];
     private readonly object _gate = new();
     private long _ticks;
+    private long _faults;
 
     // Lock order: this gate, then the transport session gate, then the service runtime gate. Nothing in
     // the transport knows about NETRUN, so the order cannot be reversed.
-    public NetRunHostService(GameNetworkService game)
+    public NetRunHostService(GameNetworkService game, ILogger<NetRunHostService> log)
     {
         ArgumentNullException.ThrowIfNull(game);
+        ArgumentNullException.ThrowIfNull(log);
         _game = game;
+        _log = log;
         _clock = new QuantumClock(game);
         _runtime = new NetRunRuntime(_clock);
         _runtime.Actions.AttachTransport(this);
@@ -45,6 +49,9 @@ internal sealed class NetRunHostService :  BackgroundService, INetRunTransport, 
 
     public long TickCount => Volatile.Read(ref _ticks);
 
+    /// <summary>Ticks that ended in a domain exception. Non-zero is a defect, never normal traffic.</summary>
+    public long FaultCount => Volatile.Read(ref _faults);
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(100));
@@ -54,8 +61,20 @@ internal sealed class NetRunHostService :  BackgroundService, INetRunTransport, 
             {
                 lock (_gate)
                 {
-                    _runtime.Tick();
-                    Interlocked.Increment(ref _ticks);
+                    try
+                    {
+                        _runtime.Tick();
+                        Interlocked.Increment(ref _ticks);
+                    }
+                    catch (Exception failure)
+                    {
+                        // One domain tick failing must not stop the Host process: the transport, the round
+                        // and the other subsystems keep running, and the fault is counted and logged so it
+                        // is diagnosed instead of appearing as a dead server (§18.2, BRIDGE-001).
+                        Interlocked.Increment(ref _faults);
+                        _log.LogError(failure, "NETRUN tick {Tick} failed; the domain continues with the next quantum.",
+                            Volatile.Read(ref _ticks));
+                    }
                 }
             }
         }

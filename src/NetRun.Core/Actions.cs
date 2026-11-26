@@ -340,6 +340,10 @@ public sealed class ActionPipeline(
         public string? Result;
         public long CompletedAt;
         public long InTransitDeadline;
+        // The exact holds this operation made, so a timeout or a cancel returns its own capacity and never
+        // a neighbour's (RES-001). None means the action cost nothing in that pool.
+        public ReservationId ComputeReservation = ReservationId.None;
+        public ReservationId MemoryReservation = ReservationId.None;
     }
 
     private enum OperationState : byte
@@ -567,7 +571,8 @@ public sealed class ActionPipeline(
         var prepared = new PreparedAction(operationId, context, action, authorization.Token,
             compute.Reservation, memory.Reservation,
             checked(now + _options.PrepareLifetimeMilliseconds));
-        Record(operationId, descriptor, request, digest, OperationState.Preparing, null);
+        Record(operationId, descriptor, request, digest, OperationState.Preparing, null,
+            compute.Reservation, memory.Reservation);
         _idempotency[(request.Principal.Value, request.IdempotencyKey)] = operationId.Value;
         _prepared.Add((prepared.PrepareExpiresAtMilliseconds, operationId.Value));
         return new PrepareOutcome(ActionStatus.Prepared, operationId, prepared);
@@ -608,6 +613,7 @@ public sealed class ActionPipeline(
             if (_transport is null)
             {
                 ReleaseReserves(prepared);
+                ClearReserves(record);
                 record.State = OperationState.Failed;
                 record.Reason = "no_transport";
                 record.CompletedAt = _clock.NowMilliseconds;
@@ -619,6 +625,7 @@ public sealed class ActionPipeline(
             if (!dispatched.Accepted)
             {
                 ReleaseReserves(prepared);
+                ClearReserves(record);
                 record.State = OperationState.Failed;
                 record.Reason = dispatched.Reason ?? dispatched.Status.ToString();
                 record.CompletedAt = _clock.NowMilliseconds;
@@ -626,6 +633,7 @@ public sealed class ActionPipeline(
                     Reason: record.Reason);
             }
             ConsumeReserves(prepared);
+            ClearReserves(record);
             record.State = OperationState.InTransit;
             record.Result = dispatched.Result;
             record.InTransitDeadline = _clock.NowMilliseconds + _options.RemoteTimeoutMilliseconds;
@@ -638,6 +646,7 @@ public sealed class ActionPipeline(
         if (!executed.Succeeded)
         {
             ReleaseReserves(prepared);
+            ClearReserves(record);
             record.State = OperationState.Failed;
             record.Reason = executed.Reason ?? executed.Status.ToString();
             record.CompletedAt = _clock.NowMilliseconds;
@@ -646,6 +655,7 @@ public sealed class ActionPipeline(
         }
 
         ConsumeReserves(prepared);
+        ClearReserves(record);
         record.State = OperationState.Committed;
         record.Result = executed.Result;
         record.CompletedAt = _clock.NowMilliseconds;
@@ -717,6 +727,7 @@ public sealed class ActionPipeline(
         ReleaseReserves(prepared);
         if (record is not null)
         {
+            ClearReserves(record);
             record.State = OperationState.Cancelled;
             record.Reason = reason ?? "cancelled";
             record.CompletedAt = _clock.NowMilliseconds;
@@ -831,10 +842,15 @@ public sealed class ActionPipeline(
     }
 
     /// <summary>
-    /// Records an event a program produced after its own committed step. It goes through the same queue and the
-    /// same topic counters as the events of actions, so a program cannot invent a system event (PRIM-004).
+    /// Publishes an event a program produced. A program speaks in its own namespace only: a topic outside
+    /// <c>program.</c> is prefixed rather than accepted, so a script cannot forge a system event such as
+    /// the alarm topic by naming it (PRIM-004, AT-18).
     /// </summary>
-    public void PublishProgramEvent(string topic, string payload) => EmitEvent(topic, payload);
+    public void PublishProgramEvent(string topic, string payload) =>
+        EmitEvent(topic.StartsWith("program.", StringComparison.Ordinal) ? topic : "program." + topic, payload);
+
+    /// <summary>Events discarded because the bounded queue was full. Non-zero is a finding, not noise.</summary>
+    public long DroppedEvents { get; private set; }
 
     /// <summary>Drains the events produced by committed actions. The owner publishes them after commit.</summary>
     public ActionEvent[] DrainEvents()
@@ -885,22 +901,36 @@ public sealed class ActionPipeline(
             _resources.Release(prepared.MemoryReservation, prepared.Context.Principal);
     }
 
+    /// <summary>
+    /// Returns the holds of one cancelled operation. Release is idempotent, and only this operation's own
+    /// reservations are named: a principal may have several operations prepared on the same host, and
+    /// releasing all of them would let a neighbour commit for free (RES-001, SVC-002).
+    /// </summary>
     private void ReclaimReserves(OperationRecord record)
     {
-        foreach (var reservation in _resources.Provider(record.ExecutionHost))
-        {
-            if (reservation.Owner == record.Principal && reservation.IsActive)
-                _resources.Release(reservation.Id, record.Principal);
-        }
+        if (!record.ComputeReservation.IsNone)
+            _resources.Release(record.ComputeReservation, record.Principal);
+        if (!record.MemoryReservation.IsNone)
+            _resources.Release(record.MemoryReservation, record.Principal);
+        ClearReserves(record);
+    }
+
+    private static void ClearReserves(OperationRecord record)
+    {
+        record.ComputeReservation = ReservationId.None;
+        record.MemoryReservation = ReservationId.None;
     }
 
     private void Record(OperationId id, ActionDescriptor descriptor, in ActionRequest request, string digest,
-        OperationState state, string? reason)
+        OperationState state, string? reason, ReservationId computeReservation = default,
+        ReservationId memoryReservation = default)
     {
         _operations[id.Value] = new OperationRecord(id, descriptor, request, digest, _clock.NowMilliseconds)
         {
             State = state,
-            Reason = reason
+            Reason = reason,
+            ComputeReservation = computeReservation,
+            MemoryReservation = memoryReservation
         };
     }
 
@@ -1090,9 +1120,13 @@ public sealed class ActionPipeline(
     {
         if (string.IsNullOrEmpty(topic))
             return;
-        // An event that cannot be delivered is never dropped in silence: the caller sees the bounded result.
+        // The queue is bounded and the oldest event is dropped when it is full. The drop is counted so the
+        // owner can see it instead of a silently lost event being taken for delivered (ARCH-004).
         _events.Enqueue(new ActionEvent(topic, payload, OperationId.None, _clock.NowMilliseconds));
         while (_events.Count > _options.MaxPendingEvents)
+        {
             _events.Dequeue();
+            DroppedEvents++;
+        }
     }
 }

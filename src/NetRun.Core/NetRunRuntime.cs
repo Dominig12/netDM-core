@@ -36,6 +36,9 @@ public sealed class NetRunRuntime : IEffectTargets
     private readonly ISimulationClock _clock;
     private readonly NetRunRuntimeOptions _options;
     private readonly Dictionary<string, int> _publishedTopics = new(StringComparer.Ordinal);
+    /// <summary>Upper bound of distinct topic counters kept for diagnostics; further topics are aggregated.</summary>
+    private const int MaxPublishedTopics = 512;
+    private const string TopicOverflow = "topic.overflow";
     private ulong _nextPrincipal;
     private ulong _nextIdentity;
 
@@ -208,7 +211,14 @@ public sealed class NetRunRuntime : IEffectTargets
         var events = Actions.DrainEvents();
         foreach (var item in events)
         {
-            _publishedTopics[item.Topic] = _publishedTopics.GetValueOrDefault(item.Topic) + 1;
+            // The counter table is bounded: user programs can name arbitrary topics, and an unbounded map of
+            // them would grow for the whole round (PRIM-004, ARCH-004). Overflow is aggregated, not lost.
+            if (_publishedTopics.TryGetValue(item.Topic, out var published))
+                _publishedTopics[item.Topic] = published + 1;
+            else if (_publishedTopics.Count < MaxPublishedTopics)
+                _publishedTopics[item.Topic] = 1;
+            else
+                _publishedTopics[TopicOverflow] = _publishedTopics.GetValueOrDefault(TopicOverflow) + 1;
             // §9.3: an alarm reaches the neighbours over the links that exist, one hop and no further.
             // The host that noticed raised its own level; its neighbours only become suspicious.
             if (item.Topic == "security.breach.detected" && Hosts.Get(item.Payload) is { } alarmed)

@@ -175,6 +175,40 @@ internal static class ActionTests
         var aged = runtime.Actions.Execute(Request(actor, deck.Id, door.Id, "window-0"), probe);
         Equal(ActionStatus.UnknownOutcome, aged.Status,
             "a replay outside the idempotency window is unknown, not executed again");
+
+        // Two operations of one principal on one host: an expired neighbour must return only its own holds,
+        // otherwise the survivor commits without ever paying for its compute or memory (RES-001, SVC-002).
+        var sharedClock = new ManualSimulationClock();
+        var sharedRuntime = new NetRunRuntime(sharedClock, new NetRunRuntimeOptions(MaxOperations: 64));
+        var sharedDeck = sharedRuntime.RegisterHost(new HostDefinition("deck.reserve", HostClass.Cyberdeck,
+            Compute: new ComputeComponent(100, 20), Memory: new MemoryComponent(4))).Host!;
+        var sharedDoor = sharedRuntime.RegisterHost(new HostDefinition("door.reserve", HostClass.Terminal,
+            Compute: new ComputeComponent(1, 1), Memory: new MemoryComponent(1))).Host!;
+        var sharedActor = sharedRuntime.NewPrincipal();
+        sharedRuntime.Authority.Grant(sharedActor, sharedDeck.Id, CapabilityCategory.Execution, null, 60_000,
+            GrantSource.Granted, PrincipalId.None);
+        sharedRuntime.Authority.Grant(sharedActor, sharedDoor.Id, CapabilityCategory.Control, "machine.door", 60_000,
+            GrantSource.Granted, PrincipalId.None);
+        var sharedAction = new DoorAction();
+        sharedRuntime.Actions.Register(sharedAction);
+        var firstHold = sharedRuntime.Actions.Prepare(
+            Request(sharedActor, sharedDeck.Id, sharedDoor.Id, "hold-a"), sharedAction);
+        Check(firstHold.Succeeded, "the first operation on the shared host is prepared");
+        sharedClock.Advance(4_000);
+        var secondHold = sharedRuntime.Actions.Prepare(
+            Request(sharedActor, sharedDeck.Id, sharedDoor.Id, "hold-b"), sharedAction);
+        Check(secondHold.Succeeded, "the second operation on the shared host is prepared");
+        Equal(4, sharedRuntime.Resources.Provider(sharedDeck.Id).Count(reservation => reservation.IsActive),
+            "each prepared operation holds its own compute and memory");
+        sharedClock.Advance(1_500);
+        var expiredNeighbour = sharedRuntime.Tick();
+        Check(expiredNeighbour.ExpiredOperations >= 1, "the older prepare window expires");
+        Equal(2, sharedRuntime.Resources.Provider(sharedDeck.Id).Count(reservation => reservation.IsActive),
+            "an expired operation returns only its own holds");
+        Equal(ActionStatus.Committed, sharedRuntime.Actions.Commit(secondHold.Prepared!).Status,
+            "the neighbour whose window is still open commits");
+        Equal(0, sharedRuntime.Resources.Provider(sharedDeck.Id).Count(reservation => reservation.IsActive),
+            "the committed operation consumed its own holds");
     }
 
     private static ActionRequest Request(PrincipalId actor, HostId executionHost, HostId targetHost, string key) =>
