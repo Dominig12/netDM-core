@@ -61,6 +61,14 @@ if ($groups -contains 'host') {
     Invoke-Check 'Smoke tests' { dotnet run --project tests/NetDM.SmokeTests -c Release }
     Invoke-Check 'NETRUN domain tests' { dotnet run --project tests/NetRun.Tests -c Release }
     Invoke-Check 'Host IPC' { pwsh -NoProfile -File tests/host-ipc.ps1 }
+    Invoke-Check 'IPC contract' {
+        if (Test-Path -LiteralPath $GameRepository) {
+            pwsh -NoProfile -File scripts/check-ipc-contract.ps1 -GameRepository $GameRepository
+        }
+        else {
+            pwsh -NoProfile -File scripts/check-ipc-contract.ps1
+        }
+    } { param($out) $out -match 'IPC_CONTRACT_PASS' }
 }
 if ($groups -contains 'tgui') {
     $tgui = Join-Path $GameRepository 'tgui'

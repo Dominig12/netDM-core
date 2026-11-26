@@ -16,6 +16,11 @@ jobs:
           dotnet build src/NetDM.BenchmarkHost/NetDM.BenchmarkHost.csproj --configuration Release
       - name: Core concurrency and consistency tests
         run: dotnet run --project tests/NetDM.SmokeTests --configuration Release
+      - name: NETRUN domain tests
+        run: dotnet run --project tests/NetRun.Tests --configuration Release
+      - name: IPC contract truth check
+        shell: pwsh
+        run: ./scripts/check-ipc-contract.ps1
       - name: Framed IPC and session isolation over Unix socket
         shell: pwsh
         run: ./tests/host-ipc.ps1
@@ -44,6 +49,11 @@ jobs:
           dotnet build src/NetDM.BenchmarkHost/NetDM.BenchmarkHost.csproj --configuration Release
       - name: Core correctness on Windows
         run: dotnet run --project tests/NetDM.SmokeTests --configuration Release
+      - name: NETRUN domain correctness
+        run: dotnet run --project tests/NetRun.Tests --configuration Release
+      - name: IPC contract truth check
+        shell: pwsh
+        run: ./scripts/check-ipc-contract.ps1
       - name: Framed IPC and session isolation over named pipe
         shell: pwsh
         run: ./tests/host-ipc.ps1

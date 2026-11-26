@@ -17,9 +17,10 @@
 
 ```powershell
 dotnet build src/NetDM.Host -c Release                 # сборка всего C#-слоя, 0 предупреждений
-dotnet run --project tests/NetRun.Tests -c Release     # домен NETRUN (по команде владельца)
+dotnet run --project tests/NetRun.Tests -c Release     # домен NETRUN (574 утверждения)
 dotnet run --project tests/NetDM.SmokeTests -c Release # транспорт и сервисы
 pwsh -NoProfile -File tests/host-ipc.ps1               # живой Host через IPC: NETDM_IPC_PASS
+pwsh -File scripts/check-ipc-contract.ps1 -GameRepository <MOLOT>  # DM↔C# операции: IPC_CONTRACT_PASS
 pwsh -File scripts/check-all.ps1 -Only host            # группа проверок Host целиком
 ```
 
