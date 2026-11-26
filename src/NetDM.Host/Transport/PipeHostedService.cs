@@ -476,8 +476,11 @@ public sealed class PipeHostedService(NetworkRuntime runtime, PriorityWorkSchedu
             if (!_gameOwner.Wait(0))
                 return new PipeResponse(request.Id, false, "owner_busy");
             fence = Guid.NewGuid();
-            // The round's research ledger survives sessions of the same round and Host restarts.
+            // The round's research ledger survives sessions of the same round and Host restarts. The open
+            // itself runs on the background loop; this waits for it briefly so the first research command
+            // normally still finds the ledger ready, and a slow disk never holds the handshake longer.
             research.OpenRound(round);
+            research.WaitForStorage(500);
             ownedStream = game.ResetSession().StreamId;
             stagedProtocol = request.ProtocolMinor == 1;
             _sync = new(stagedProtocol ? "awaiting_snapshot" : "development", ownedStream);

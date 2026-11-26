@@ -50,6 +50,12 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
     }
 
     /// <summary>Opens the round's journal; the same round keeps its ledger across Host sessions.</summary>
+    /// <remarks>
+    /// The replay itself is deliberately not run here. This method is called on the IPC session's hello
+    /// path, and reading plus fsync-ing a large journal under the domain gate would hold the pipe reader
+    /// and every Status() caller for as long as the disk takes. The background loop opens the journal on
+    /// its next pass; <see cref="WaitForStorage"/> gives the caller a bounded wait for that to happen.
+    /// </remarks>
     public void OpenRound(Guid round)
     {
         lock (_gate)
@@ -62,14 +68,27 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
                 _openError = null;
                 _reported = false;
                 _recoveryDelayMs = RecoveryMinMs;
+                // Readers see "opening" until the loop has an answer instead of "closed".
+                _closedState = "opening";
             }
             _round = round;
+            _openingSameRound = sameRound;
             // Shell programs of the round live next to its journal.
             Diagnostics.ShellPrograms.Bind(_directory, round);
-            // A session that names its round always gets an attempt; the timer only spaces the retries.
-            OpenJournal(round, sameRound);
+            // The loop must try now, not after the previous attempt's backoff.
+            _opened.Reset();
+            Volatile.Write(ref _nextRecovery, 0);
+            Interlocked.Exchange(ref _openWanted, 1);
         }
     }
+
+    /// <summary>
+    /// Waits a bounded time for the round's journal open attempt to finish. The hello path uses this so a
+    /// normal journal is still open before the first research command, while a slow disk cannot stall the
+    /// session handshake for longer than the bound.
+    /// </summary>
+    public void WaitForStorage(int milliseconds) =>
+        _opened.Wait(Math.Clamp(milliseconds, 0, 2000));
 
     /// <summary>Durable research storage as a readiness signal (§17.4).</summary>
     public sealed record StorageReadiness(bool Ready, string State);
@@ -104,6 +123,12 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
     private long _nextRecovery, _lastAttempt = long.MinValue / 2, _recoveries;
     private int _recoveryDelayMs = RecoveryMinMs;
     private bool _reported;
+    /// <summary>Set by a session hello; the background loop consumes it and opens the journal.</summary>
+    private int _openWanted;
+    /// <summary>A hello waiting for the journal signals this when the open attempt finishes.</summary>
+    private readonly ManualResetEventSlim _opened = new(false);
+    /// <summary>Whether the pending open continues the same round (a recovery) or names a new one.</summary>
+    private bool _openingSameRound;
 
     /// <summary>
     /// Replays the round's journal and proves it writable. On failure research stays blocked: nothing is
@@ -166,6 +191,11 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
             _closedState = "refused";
             Failed(path, exception.Message, exception);
         }
+        finally
+        {
+            // Whoever waits for this round's storage learns the answer: ready, faulted, corrupt or refused.
+            _opened.Set();
+        }
     }
 
     private void Failed(string path, string error, Exception? exception)
@@ -185,14 +215,30 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
     /// </summary>
     private void RecoverStorage()
     {
-        if (Volatile.Read(ref _ledger) is { Faulted: false } || Environment.TickCount64 < Volatile.Read(ref _nextRecovery))
+        var wanted = Interlocked.Exchange(ref _openWanted, 0) == 1;
+        // Fast path: nothing asks for an open and the current ledger is healthy or the retry is not due.
+        // A session hello always goes through the lock, because the requested round may differ from the
+        // ledger that is still open for the previous round.
+        if (!wanted &&
+            (Volatile.Read(ref _ledger) is { Faulted: false } ||
+             Environment.TickCount64 < Volatile.Read(ref _nextRecovery)))
             return;
         lock (_gate)
         {
-            if (_round is not { } round || _ledger is { Faulted: false } ||
-                (_ledger is null && _closedState is "refused" or "corrupt"))
+            if (_round is not { } round ||
+                (_ledger is { Faulted: false } open && open.Round == round) ||
+                // A refused or corrupt journal is not retried by the background loop, but a session hello
+                // always gets a fresh attempt: the operator may have restored or replaced the file.
+                (!wanted && _ledger is null && _closedState is "refused" or "corrupt"))
+            {
+                // Nothing to attempt: release a hello that is waiting for an answer instead of letting it
+                // time out, so a refused or corrupt journal is reported at once.
+                _opened.Set();
                 return;
-            OpenJournal(round, true);
+            }
+            var sameRound = _openingSameRound;
+            _openingSameRound = true;
+            OpenJournal(round, sameRound);
         }
     }
 

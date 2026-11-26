@@ -19,7 +19,7 @@
 
 ## 2. На что опирается
 
-К P12 уже готово (см. `docs/implementation-status.ru.md`):
+К P12 уже готово (см. `docs/archive/implementation-status.ru.md`):
 
 | Что есть | Как используется в P12 |
 |---|---|

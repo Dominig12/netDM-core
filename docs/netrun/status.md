@@ -1127,3 +1127,17 @@ NETRUN-тике, переполнение курсора планировщик�
 ограничение профиля `door_station` (нет кнопок blast-дверей в герметичном мире). NETRUN-тесты
 `netrun_client_life`, `netrun_client`, `netrun_adapter` — PASS. `clean_run.lk: False` из-за того же
 `door_station`.
+
+## 39. Второй заход: CI, контракт, journal I/O, UI-002 (26.11.2026, вечер)
+
+- В CI добавлены `tests/NetRun.Tests` и проверка IPC-контракта; `check-all -Only host` её тоже гоняет.
+- `scripts/check-ipc-contract.ps1` сверяет операции DM-моста (core и игровой) с тем, что принимает
+  Host; сейчас `IPC_CONTRACT_PASS bridges=2 host_ops=77`.
+- `ResearchHost` больше не читает журнал под `_gate` на hello: открытие в фоновом цикле, hello ждёт
+  ограниченно, состояние `opening`, восстановление файла оператором подхватывается следующей сессией.
+- Черновик программы в окне NETRUN переживает переключение вкладок (UI-002), есть тест.
+- `NetRunHostService` разделён на сервис и проекции (`NetRunHostService.Projections.cs`), поведение
+  не менялось.
+- Устаревшие документы фазы P0–P13 (≈605 КБ) перенесены в `docs/archive/`.
+- Фактический прогон после правок: build 0/0, smoke PASS, домен 574 PASS, `NETDM_IPC_PASS`,
+  `NETDM_WORLD_PASS`, `tgui:tsc` exit 0, jest 11 suites / 111 tests PASS.
