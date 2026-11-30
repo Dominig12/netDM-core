@@ -1,12 +1,14 @@
 name: SS13 gameplay J/K/L/M/N smoke
 
 # Short automated comparison on shared CI; long manual tests are milestone-only.
+# The suite lives in the benchmark developer host (ADR-0008): the game host no
+# longer serves /api/benchmark-suite*.
 on:
   pull_request:
     paths:
       - 'src/NetDM.Core/**'
-      - 'src/NetDM.Host/Benchmarks/**'
-      - 'src/NetDM.Host/wwwroot/**'
+      - 'src/NetDM.Benchmarks/**'
+      - 'src/NetDM.BenchmarkHost/**'
       - 'scripts/compare-gameplay.py'
       - '.github/workflows/gameplay-benchmark.yml'
   workflow_dispatch:
@@ -23,20 +25,27 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-      - name: Build host
+      - name: Build benchmark host
         run: |
-          dotnet build src/NetDM.Host/NetDM.Host.csproj -c Release
+          dotnet build src/NetDM.Core/NetDM.Core.csproj -c Release
+          dotnet build src/NetDM.Benchmarks/NetDM.Benchmarks.csproj -c Release
           dotnet build src/NetDM.BenchmarkHost/NetDM.BenchmarkHost.csproj -c Release
       - name: Run J, K, L, M and N gameplay suites
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p benchmarks/results/gameplay-ci
-          dotnet run --project src/NetDM.Host/NetDM.Host.csproj -c Release --no-build \
+          dotnet run --project src/NetDM.BenchmarkHost/NetDM.BenchmarkHost.csproj -c Release --no-build \
             > benchmarks/results/gameplay-ci/host.log 2>&1 &
           host_pid=$!
           trap 'kill "$host_pid" 2>/dev/null || true' EXIT
-          python3 scripts/compare-gameplay.py --out benchmarks/results/gameplay-ci
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:5080/api/health >/dev/null 2>&1; then ready=1; break; fi
+            sleep 1
+          done
+          test "$ready" = "1" || { cat benchmarks/results/gameplay-ci/host.log >&2; exit 1; }
+          python3 scripts/compare-gameplay.py --url http://127.0.0.1:5080 --out benchmarks/results/gameplay-ci
       - name: Attach JSON and ZIP reports
         if: always()
         uses: actions/upload-artifact@v4

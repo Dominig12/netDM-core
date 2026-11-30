@@ -206,6 +206,9 @@ public sealed class ShellPrograms
     private Guid _round;
     private string? _written, _writtenStructure;
     private long _lastWrite;
+    private long _retryWriteAt;
+    private const int WriteRetryMs = 1_000;
+    private const string CheckpointUnavailable = "checkpoint unavailable";
     /// <summary>
     /// What restoring depends on (programs, their state, phase, runs, the "phase runs" mark) is written at
     /// once. Fuel, reasons and last observations only change what a restored program reports: they are
@@ -213,7 +216,7 @@ public sealed class ShellPrograms
     /// </summary>
     public const int LazyWriteMs = 5_000;
 
-    /// <summary>The last failure to write the programs file, or null; programs keep running in memory.</summary>
+    /// <summary>The last error opening or writing the programs file, if any.</summary>
     public string? SaveError { get; private set; }
 
     /// <summary>Called when a session names its round; applied by the loop that runs the programs.</summary>
@@ -240,6 +243,8 @@ public sealed class ShellPrograms
         Moves.Clear();
         _nextId = 0;
         _written = _writtenStructure = null;
+        _retryWriteAt = 0;
+        SaveError = null;
         try
         {
             if (!File.Exists(_path))
@@ -277,7 +282,7 @@ public sealed class ShellPrograms
         {
             // The Host stopped inside this phase: what it sent is unknown, and it is not sent again.
             program.Sent = [];
-            program.Reason = "restored after an interrupted phase";
+            program.Reason = "phase outcome unknown after Host restart";
             if (program.Phase + 1 < program.Phases.Length)
                 program.State = "waiting";
             else if (program.Rule is null && program.Every == 0)
@@ -318,10 +323,6 @@ public sealed class ShellPrograms
     private List<Dictionary<string, JsonElement>> Fields(IReadOnlyList<ShellRecord> records) =>
         records.Select(record => record.Fields.ToDictionary(pair => pair.Key, pair => JsonSerializer.SerializeToElement(pair.Value), StringComparer.Ordinal)).ToList();
 
-    /// <summary>
-    /// Writes the programs when they differ from what is on disk: temporary file, then rename. A change
-    /// restoring depends on, or <paramref name="durable"/>, is written now; the rest waits for <see cref="LazyWriteMs"/>.
-    /// </summary>
     private void Save(bool durable = false)
     {
         // What "programs" shows, without fuel: a rule's own spending must not wake it again.
@@ -332,14 +333,25 @@ public sealed class ShellPrograms
             _programsText = visible;
             _programsRevision++; // Rules that read "programs" see the change.
         }
+        TryWritePrograms(durable);
+    }
+
+    /// <summary>
+    /// Replaces the saved programs atomically. A durable checkpoint bypasses the lazy write interval,
+    /// and all writes share the same retry delay after an I/O failure.
+    /// </summary>
+    private bool TryWritePrograms(bool durable)
+    {
         if (_path is null)
-            return;
+            return true; // Only bound rounds persist programs.
+        var now = Environment.TickCount64;
+        if (now < _retryWriteAt)
+            return false;
         var structure = string.Join(";", Programs.Where(program => !program.Finished).Select(program =>
             $"{program.Id}|{program.Owner}|{program.Provider}|{program.State}|{program.Resume}|{program.Phase}|{program.Runs}|{program.InPhase}|{program.Kept}|{program.Source?.GetHashCode()}|{program.Generation}|{program.EventCursor}"))
             + "#" + Moves.Count.ToString(CultureInfo.InvariantCulture);
-        var now = Environment.TickCount64;
         if (!durable && structure == _writtenStructure && now - _lastWrite < LazyWriteMs)
-            return;
+            return true;
         var file = new SavedFile(FileVersion, _round, _nextId, Programs.Where(program => !program.Finished).Select(program => new SavedProgram(
             program.Id, program.Name, program.Instance, program.Owner.Id, program.Owner.Generation, program.Provider.Id, program.Provider.Generation,
             program.Rule, program.Phases, program.LastEvent, program.Phase, program.Runs, program.State, program.Resume, program.ThrottledFrom,
@@ -349,7 +361,7 @@ public sealed class ShellPrograms
         if (text == _written)
         {
             _writtenStructure = structure;
-            return;
+            return true;
         }
         var writeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         try
@@ -369,12 +381,19 @@ public sealed class ShellPrograms
             _written = text;
             _writtenStructure = structure;
             _lastWrite = now;
+            _retryWriteAt = 0;
             SaveError = null;
-            _writeTiming?.Invoke(writeStarted, true);
+            return true;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             SaveError = exception.Message;
+            _retryWriteAt = Environment.TickCount64 + WriteRetryMs;
+            return false;
+        }
+        finally
+        {
+            _writeTiming?.Invoke(writeStarted, true);
         }
     }
 
@@ -517,13 +536,16 @@ public sealed class ShellPrograms
         // "on <pipeline>" or "every <seconds>" begins the executable body; wait separates phases.
         var lines = declarations.Body.Split('\n');
         string? rule = null;
+        var ruleStart = 0;
         var every = 0;
         var offset = text.Length - declarations.Body.Length;
         var first = lines[0].TrimStart();
         if (first.StartsWith("on", StringComparison.Ordinal) && (first.Length == 2 || char.IsWhiteSpace(first[2])))
         {
-            rule = first[2..].Trim();
-            offset = lines[0].Length + 1;
+            var pipeline = first[2..].TrimStart();
+            rule = pipeline.TrimEnd();
+            ruleStart = offset + lines[0].Length - pipeline.Length;
+            offset += lines[0].Length + 1;
             lines = lines[1..];
         }
         else if (first.StartsWith("every", StringComparison.Ordinal) && (first.Length == 5 || char.IsWhiteSpace(first[5])))
@@ -531,7 +553,7 @@ public sealed class ShellPrograms
             if (!int.TryParse(first[5..].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out every) ||
                 every < MinEverySeconds || every > MaxEverySeconds)
                 return JsonSerializer.SerializeToElement(Refuse("invalid_argument", $"every <{MinEverySeconds}-{MaxEverySeconds} seconds>"));
-            offset = lines[0].Length + 1;
+            offset += lines[0].Length + 1;
             lines = lines[1..];
         }
         if (declarations.Watches.Count > 0 && (rule is null || !rule.StartsWith("events", StringComparison.Ordinal) ||
@@ -563,13 +585,15 @@ public sealed class ShellPrograms
         var presets = new Dictionary<string, IReadOnlyList<ShellRecord>>(StringComparer.Ordinal) { ["event"] = [], ["result"] = [], ["state"] = [] };
         if (rule is not null)
         {
+            const string conditionPrefix = "if ";
             var checkedRule = rule.Length == 0
                 ? new ShellResult(ShellStatus.ParseError, [], 0, "on needs a pipeline")
-                : NetShell.RunScript("if " + rule + "\nend", silent, ShellCommandService.ProgramLimits, silent,
+                : NetShell.RunScript(conditionPrefix + rule + "\nend", silent, ShellCommandService.ProgramLimits, silent,
                     validateSource: (commandName, args, variable) => commandName == "programs"
                         ? "programs cannot be a rule source" : ShellCommandService.Source.Validate(commandName, args, variable));
             if (!checkedRule.Ok)
-                return JsonSerializer.SerializeToElement(Refuse(Code(checkedRule.Status), checkedRule.Error ?? "", Math.Max(0, checkedRule.Position - 1)));
+                return JsonSerializer.SerializeToElement(Refuse(Code(checkedRule.Status), checkedRule.Error ?? "",
+                    ruleStart + Math.Max(0, checkedRule.Position - conditionPrefix.Length)));
         }
         foreach (var (phase, start) in phases)
         {
@@ -727,8 +751,8 @@ public sealed class ShellPrograms
             var program = Programs[index];
             if (session.Services.ResidentCommandNode(program.Owner, program.Provider, program.Instance) is not { } origin)
             {
-                // A program carried into a new runtime waits for its endpoints; any other leaves with them.
-                if ((program.Detached || program.Kept) && !program.Finished)
+                // A restored program waits for its endpoints so its owner can read an interrupted outcome.
+                if (program.Detached || (program.Kept && !program.Finished))
                 {
                     if (program.DetachedSince == 0)
                         program.DetachedSince = now;
@@ -889,18 +913,43 @@ public sealed class ShellPrograms
         }
         if (due.Count > 0)
         {
-            // Every phase of this pass is marked on disk with one durable write before any of them runs: a
-            // crash in between runs none of them twice (at most once), and the pass waits on the disk once.
+            // Write one checkpoint for the pass before admitting any phase to execution.
             foreach (var (program, _) in due)
             {
                 if (program.Phase == 0)
                     program.Runs++;
                 program.InPhase = true;
-                PhasesRun++;
             }
-            Save(durable: true);
-            foreach (var (program, scope) in due)
-                sent |= RunPhase(game, session, program, scope);
+            var checkpointWritten = false;
+            try
+            {
+                checkpointWritten = TryWritePrograms(durable: true);
+            }
+            finally
+            {
+                if (!checkpointWritten)
+                {
+                    // Keep the selected phase and its inputs, including an event the rule already consumed.
+                    foreach (var (program, _) in due)
+                    {
+                        if (program.Phase == 0)
+                            program.Runs--;
+                        program.InPhase = false;
+                        program.State = "running";
+                        program.Reason = CheckpointUnavailable;
+                    }
+                }
+            }
+            if (checkpointWritten)
+            {
+                foreach (var (program, scope) in due)
+                {
+                    if (program.Reason == CheckpointUnavailable)
+                        program.Reason = "";
+                    PhasesRun++;
+                    sent |= RunPhase(game, session, program, scope);
+                }
+            }
         }
         if (sent)
             game.DrainSubmissions();

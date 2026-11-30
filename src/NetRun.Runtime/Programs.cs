@@ -76,7 +76,9 @@ public sealed record ProgramDefinition(
     HostId ExecutionHost,
     IReadOnlyList<ProgramStep> Steps,
     int InstructionBudget = 512,
-    int MaxRunMilliseconds = 600_000);
+    int MaxRunMilliseconds = 600_000,
+    HostId OriginHost = default,
+    long OperatorSession = 0);
 
 public sealed record ProgramSnapshot(
     ProcessId Process,
@@ -128,6 +130,7 @@ public sealed class ProgramScheduler(ISimulationClock clock, ActionPipeline acti
         public long ResumeAt;
         /// <summary>When an accepted operation must be reported as unknown instead of waiting forever.</summary>
         public long OperationDeadline;
+        public OperationId PendingOperation;
         public long StartedAt = createdAt;
         public string? Fault;
         public string? LastAction;
@@ -226,12 +229,23 @@ public sealed class ProgramScheduler(ISimulationClock clock, ActionPipeline acti
             }
             if (instance.State == ProgramState.WaitingForOperation)
             {
-                // An answer that never comes becomes an unknown outcome and faults the program: it must not hold
-                // its slot and its owner forever (SVC-002, §6.2).
-                if (instance.OperationDeadline > nowMilliseconds)
-                    continue;
-                Fault(instance, "unknown_outcome");
-                continue;
+                var outcome = _actions.Operation(instance.PendingOperation);
+                if (outcome is { Status: ActionStatus.Committed })
+                {
+                    instance.LastOutcome = nameof(ActionStatus.Committed).ToLowerInvariant();
+                    instance.PendingOperation = OperationId.None;
+                    instance.State = ProgramState.Running;
+                }
+                else if (outcome is not null && outcome.Status != ActionStatus.Accepted)
+                {
+                    instance.LastOutcome = outcome.Status.ToString().ToLowerInvariant();
+                    Fault(instance, outcome.Reason ?? instance.LastOutcome);
+                }
+                else if (instance.OperationDeadline <= nowMilliseconds &&
+                         !_actions.WaitingOnTransport(instance.PendingOperation))
+                {
+                    Fault(instance, "unknown_outcome");
+                }
             }
             if (instance.State != ProgramState.Running)
                 continue;
@@ -326,7 +340,8 @@ public sealed class ProgramScheduler(ISimulationClock clock, ActionPipeline acti
         var key = $"prog-{instance.Id.Value}-{++instance.StepCounter}";
         var target = step.Target.Resolve(instance.Definition.ExecutionHost);
         var request = new ActionRequest(instance.Owner, instance.Definition.ExecutionHost, target,
-            EntityId.None, instance.Id, CorrelationId.None, key);
+            EntityId.None, instance.Id, CorrelationId.None, key, OriginHost: instance.Definition.OriginHost,
+            OperatorSession: instance.Definition.OperatorSession);
         var outcome = _actions.Execute(request, action);
         instance.LastOutcome = outcome.Status.ToString().ToLowerInvariant();
         switch (outcome.Status)
@@ -334,6 +349,7 @@ public sealed class ProgramScheduler(ISimulationClock clock, ActionPipeline acti
             case ActionStatus.Accepted:
                 instance.State = ProgramState.WaitingForOperation;
                 instance.ResumeAt = now;
+                instance.PendingOperation = outcome.OperationId;
                 instance.OperationDeadline = now + _options.OperationTimeoutMilliseconds;
                 return false;
             case ActionStatus.Committed:
@@ -347,26 +363,6 @@ public sealed class ProgramScheduler(ISimulationClock clock, ActionPipeline acti
         }
     }
 
-    /// <summary>
-    /// Completes a program that waited for a remote operation. A lost answer is reported as such and is never
-    /// turned into a success (SVC-002).
-    /// </summary>
-    public ProgramResult CompleteOperation(ProcessId process, ActionStatus status, string? reason = null)
-    {
-        if (!_programs.TryGetValue(process.Value, out var instance))
-            return new ProgramResult(ProgramStatus.UnknownProgram, process);
-        if (instance.State != ProgramState.WaitingForOperation)
-            return new ProgramResult(ProgramStatus.NotRunning, process, "not_waiting");
-        instance.LastOutcome = status.ToString().ToLowerInvariant();
-        if (status == ActionStatus.Committed)
-        {
-            instance.State = ProgramState.Running;
-            return new ProgramResult(ProgramStatus.Ok, process);
-        }
-        Fault(instance, reason ?? status.ToString().ToLowerInvariant());
-        return new ProgramResult(ProgramStatus.Ok, process, instance.Fault);
-    }
-
     public ProgramResult Cancel(ProcessId process)
     {
         if (!_programs.TryGetValue(process.Value, out var instance))
@@ -378,12 +374,17 @@ public sealed class ProgramScheduler(ISimulationClock clock, ActionPipeline acti
     }
 
     /// <summary>Cancels everything one principal owns, for example when its session ends.</summary>
-    public int CancelOwner(PrincipalId owner)
+    public int CancelOwner(PrincipalId owner) => CancelOwner(owner, null);
+
+    public int CancelSession(PrincipalId owner, long operatorSession) => CancelOwner(owner, operatorSession);
+
+    private int CancelOwner(PrincipalId owner, long? operatorSession)
     {
         var cancelled = 0;
         foreach (var instance in _programs.Values.ToArray())
         {
-            if (instance.Owner != owner)
+            if (instance.Owner != owner ||
+                (operatorSession.HasValue && instance.Definition.OperatorSession != operatorSession.Value))
                 continue;
             _programs.Remove(instance.Id.Value);
             Carrying(instance);

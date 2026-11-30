@@ -40,6 +40,8 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
     private readonly object _gate = new();
     private readonly string _directory = Path.GetFullPath(configuration.GetValue("NetDM:ResearchDirectory", "research")!);
     private ResearchLedger? _ledger;
+    // A previous round's journal can be closed by the background opener, after it has been withdrawn from readers.
+    private ResearchLedger? _retiredLedger;
     private string? _openError;
     private CatalogUpload? _upload;
     private long _commands, _answered, _lateAnswers;
@@ -74,6 +76,7 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
                 _recoveryDelayMs = RecoveryMinMs;
                 // Readers see "opening" until the loop has an answer instead of "closed".
                 _closedState = "opening";
+                _retiredLedger = Interlocked.Exchange(ref _ledger, null) ?? _retiredLedger;
             }
             _round = round;
             _openingSameRound = sameRound;
@@ -152,8 +155,9 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
         var recovering = sameRound && (_ledger is { Faulted: true } || _openError is not null);
         _closedState = "unavailable";
         _damage = null;
-        var previous = _ledger;
+        var previous = _ledger ?? _retiredLedger;
         Volatile.Write(ref _ledger, null); // Readers take no lock: they see no ledger while the file is replayed.
+        _retiredLedger = null;
         previous?.Dispose(); // The file is opened without write sharing: the previous handle goes first.
         _upload = null;
         var path = Path.Combine(_directory, $"research-{round:N}.journal");
@@ -578,7 +582,7 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
                 continue;
             }
             var result = command.ServiceType == ServiceType
-                ? Answer(command)
+                ? Answer(session, command)
                 : _hostHandlers[command.ServiceType].Answer(game, command, out applied);
             var (status, _) = services.Acknowledge(command.DeliveryId, true, null, result);
             if (status == ServiceStatus.Ok)
@@ -613,7 +617,7 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
 
     private static long NowMs() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
-    private JsonElement Answer(HostCommand command)
+    private JsonElement Answer(IGameSession session, HostCommand command)
     {
         var ledger = Volatile.Read(ref _ledger);
         var storage = command.Instance.StartsWith(InstancePrefix, StringComparison.Ordinal)
@@ -647,7 +651,8 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
             var state = view is null || view.Destroyed ? "destroyed" : catalog is null ? "catalog_unavailable" : "online";
             // The console sees the network's account: its server's points and those of the servers it reaches.
             var pooled = view is null || catalog is null || ledger is null ? 0
-                : ledger.PooledMilli(storage, Payers(ledger, storage, view.Domain), catalog.PrimaryPointType) / ResearchLedger.Milli;
+                : ledger.PooledMilli(storage, Payers(session, ledger, storage, view.Domain, command.ProviderNode),
+                    catalog.PrimaryPointType) / ResearchLedger.Milli;
             return Json(new
             {
                 state, revision = view?.Revision ?? 0, available = pooled,
@@ -662,7 +667,7 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
             result = ledger is null
                 ? new ResearchCommandResult(ResearchOutcome.StorageUnavailable, node, 0, 0, 0)
                 : ledger.Research(storage, command.IdempotencyKey, node, args.GetProperty("quote").GetInt64(), revision,
-                    Payers(ledger, storage, ledger.Storage(storage)?.Domain)).Result;
+                    Payers(session, ledger, storage, ledger.Storage(storage)?.Domain, command.ProviderNode)).Result;
         }
         catch (ObjectDisposedException)
         {
@@ -676,16 +681,16 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
     }
 
     /// <summary>
-    /// The servers that share their points with this one: the living storages of its domain whose servers
-    /// it reaches over the game network now, nearest first. A server cut off by the network, or with its
-    /// node gone, pays nothing until it is reachable again.
+    /// The provider that received the command shares points with reachable storages in its domain, nearest first.
+    /// Service bindings and routes come from the session that delivered the command.
     /// </summary>
-    private List<string> Payers(ResearchLedger ledger, string storage, string? domain)
+    private static List<string> Payers(IGameSession session, ResearchLedger ledger, string storage, string? domain, NodeId source)
     {
         var payers = new List<string>();
-        var services = game.Services;
-        if (domain is null || services.ProviderNode(InstancePrefix + storage) is not { } source)
+        var snapshot = session.Medium.Snapshot;
+        if (domain is null || !snapshot.Physical.Nodes.ContainsKey(source))
             return payers;
+        var services = session.Services;
         var nodes = new Dictionary<NodeId, string>();
         foreach (var peer in ledger.Storages())
             if (peer.StorageId != storage && !peer.Destroyed && peer.Domain == domain &&
@@ -693,7 +698,7 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
                 nodes.TryAdd(node, peer.StorageId);
         if (nodes.Count == 0)
             return payers;
-        var reached = SharedMediumNetwork.ReachAll(game.Snapshot, [source], nodes.Keys.ToHashSet());
+        var reached = SharedMediumNetwork.ReachAll(snapshot, [source], nodes.Keys.ToHashSet());
         payers.AddRange(reached.OrderBy(entry => entry.Value.Cost).ThenBy(entry => nodes[entry.Key], StringComparer.Ordinal)
             .Select(entry => nodes[entry.Key]));
         return payers;
@@ -863,6 +868,8 @@ public sealed class ResearchHost(GameNetworkService game, IConfiguration configu
         {
             _ledger?.Dispose();
             _ledger = null;
+            _retiredLedger?.Dispose();
+            _retiredLedger = null;
         }
         base.Dispose();
     }

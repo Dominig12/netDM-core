@@ -81,7 +81,9 @@ public sealed record ActionContext(
     EntityId Entity,
     ProcessId Process,
     CorrelationId Correlation,
-    long IssuedAtMilliseconds);
+    long IssuedAtMilliseconds,
+    HostId OriginHost = default,
+    long OperatorSession = 0);
 
 public readonly record struct ActionRequest(
     PrincipalId Principal,
@@ -94,7 +96,9 @@ public readonly record struct ActionRequest(
     /// <summary>The digital identity acting, when the caller is a presence rather than a raw principal.</summary>
     IdentityId Identity = default,
     /// <summary>The controlling generation of that identity. An older generation may not act (LIFE-001).</summary>
-    ulong ControlGeneration = 0);
+    ulong ControlGeneration = 0,
+    HostId OriginHost = default,
+    long OperatorSession = 0);
 
 public enum ActionStatus : byte
 {
@@ -136,7 +140,7 @@ public interface INetRunWorldReader
     /// Hosts this principal may discover, bounded. A host it may not discover never appears, so a
     /// selector can never reveal a hidden object through a count or an error (PRIM-002, AT-12).
     /// </summary>
-    HostSnapshot[] VisibleHosts(PrincipalId principal, int limit);
+    HostSnapshot[] VisibleHosts(PrincipalId principal, int limit, HostId origin = default, int radius = 0);
 
     /// <summary>What this observer actually holds about a host; <see cref="KnowledgeLevel.Unknown"/> otherwise.</summary>
     KnowledgeLevel KnowledgeOf(PrincipalId principal, HostId host);
@@ -207,7 +211,8 @@ public interface IGameAction
 }
 
 /// <summary>How a remote action reports what the transport accepted. Acceptance is not execution.</summary>
-public readonly record struct RemoteDispatch(ActionStatus Status, string? Reason = null, string? Result = null)
+public readonly record struct RemoteDispatch(ActionStatus Status, string? Reason = null, string? Result = null,
+    bool TransportOwnsCompletion = false)
 {
     public bool Accepted => Status is ActionStatus.Accepted or ActionStatus.Committed;
 
@@ -330,6 +335,7 @@ public sealed class ActionPipeline(
         public readonly OperationId Id = id;
         public readonly ActionDescriptor Descriptor = descriptor;
         public readonly PrincipalId Principal = request.Principal;
+        public readonly long OperatorSession = request.OperatorSession;
         public readonly HostId ExecutionHost = request.ExecutionHost;
         public readonly HostId TargetHost = request.TargetHost;
         public readonly string IdempotencyKey = request.IdempotencyKey;
@@ -338,7 +344,9 @@ public sealed class ActionPipeline(
         public OperationState State;
         public string? Reason;
         public string? Result;
+        public GrantId PreparedGrant;
         public long CompletedAt;
+        public ulong ProgressOrder;
         public long InTransitDeadline;
         // The exact holds this operation made, so a timeout or a cancel returns its own capacity and never
         // a neighbour's (RES-001). None means the action cost nothing in that pool.
@@ -363,6 +371,7 @@ public sealed class ActionPipeline(
     private readonly Dictionary<(ulong Principal, string Key), ulong> _idempotency = [];
     private readonly HashSet<(ulong Principal, string Key)> _retired = [];
     private readonly Queue<(ulong Principal, string Key)> _retiredOrder = new();
+    private readonly Queue<ulong> _finishedOrder = new();
     private readonly Dictionary<string, long> _cooldowns = new(StringComparer.Ordinal);
     private readonly SortedSet<(long At, ulong Operation)> _prepared = [];
     private readonly Queue<ActionEvent> _events = new();
@@ -373,6 +382,7 @@ public sealed class ActionPipeline(
     private DigitalLifeRegistry? _lives;
     private AgentRegistry? _agents;
     private ulong _nextOperation;
+    private ulong _progressOrder;
 
     public int ActionCount => _actions.Count;
 
@@ -503,11 +513,6 @@ public sealed class ActionPipeline(
         }
         if (_retired.Contains((request.Principal.Value, request.IdempotencyKey)))
             return new PrepareOutcome(ActionStatus.UnknownOutcome, OperationId.None, null, Reason: "idempotency_window_expired");
-        // The promise "unknown key means it was never seen" holds only while the retirement window is intact.
-        // Once it is full and the log is saturated, an unknown key may be an evicted one: starting it could
-        // repeat an irreversible effect, so the pipeline refuses instead (SVC-002, §18.2).
-        if (_operations.Count >= _options.MaxOperations && _retired.Count >= _options.MaxRetiredIdempotencyKeys)
-            return new PrepareOutcome(ActionStatus.UnknownOutcome, OperationId.None, null, Reason: "idempotency_window");
 
         // A missing target is not refused here yet: the action validates first, so that "you may not see it"
         // and "it does not exist" produce the same answer and an error cannot reveal a hidden object (§6.4).
@@ -521,12 +526,13 @@ public sealed class ActionPipeline(
             // observer whether the target exists or which policy refused it (PRIM-002, AT-12).
             return new PrepareOutcome(ActionStatus.Forbidden, OperationId.None, null, Reason: "denied");
 
-        if (_operations.Count >= _options.MaxOperations)
-            EvictOldestOperation();
+        if (_operations.Count >= _options.MaxOperations && !TryEvictFinishedOperation())
+            return new PrepareOutcome(ActionStatus.LimitExceeded, OperationId.None, null, Reason: "active_operations");
 
         var operationId = new OperationId(++_nextOperation);
+        var origin = request.OriginHost.IsNone ? request.ExecutionHost : request.OriginHost;
         var context = new ActionContext(operationId, request.Principal, request.ExecutionHost, request.TargetHost,
-            request.Entity, request.Process, request.Correlation, now);
+            request.Entity, request.Process, request.Correlation, now, origin, request.OperatorSession);
 
         // Validate before the cooldown: a wrong target or missing service is the real reason an attempt
         // cannot work, and reporting "cooldown" instead would hide it (SVC-001, §6.4).
@@ -550,8 +556,8 @@ public sealed class ActionPipeline(
         // further than the declared range, is refused before anything is spent (PRIM-003, §8.2).
         if (_hops is not null)
         {
-            var hops = _hops.Distance(request.ExecutionHost, request.TargetHost);
-            if (hops < 0)
+            var hops = _hops.Distance(origin, request.TargetHost);
+            if (hops < 0 || (origin != request.ExecutionHost && _hops.Distance(request.ExecutionHost, origin) < 0))
                 return new PrepareOutcome(ActionStatus.OutOfRange, OperationId.None, null, Reason: "no_route");
             if (hops > descriptor.RangeHops)
                 return new PrepareOutcome(ActionStatus.OutOfRange, OperationId.None, null,
@@ -574,8 +580,7 @@ public sealed class ActionPipeline(
         var prepared = new PreparedAction(operationId, context, action, authorization.Token,
             compute.Reservation, memory.Reservation, prepareExpiresAt);
         Record(operationId, descriptor, request, digest, OperationState.Preparing, null,
-            compute.Reservation, memory.Reservation, prepareExpiresAt);
-        _idempotency[(request.Principal.Value, request.IdempotencyKey)] = operationId.Value;
+            compute.Reservation, memory.Reservation, prepareExpiresAt, authorization.Token.Grant);
         _prepared.Add((prepared.PrepareExpiresAtMilliseconds, operationId.Value));
         return new PrepareOutcome(ActionStatus.Prepared, operationId, prepared);
     }
@@ -618,7 +623,7 @@ public sealed class ActionPipeline(
                 ClearReserves(record);
                 record.State = OperationState.Failed;
                 record.Reason = "no_transport";
-                record.CompletedAt = _clock.NowMilliseconds;
+                RememberCompletion(record, _clock.NowMilliseconds);
                 return new ActionOutcome(ActionStatus.InvalidState, operationId, descriptor.Kind,
                     descriptor.Category, Reason: "no_transport");
             }
@@ -628,9 +633,10 @@ public sealed class ActionPipeline(
             {
                 ReleaseReserves(prepared);
                 ClearReserves(record);
-                record.State = OperationState.Failed;
+                record.State = dispatched.Status == ActionStatus.UnknownOutcome
+                    ? OperationState.UnknownOutcome : OperationState.Failed;
                 record.Reason = dispatched.Reason ?? dispatched.Status.ToString();
-                record.CompletedAt = _clock.NowMilliseconds;
+                RememberCompletion(record, _clock.NowMilliseconds);
                 return new ActionOutcome(dispatched.Status, operationId, descriptor.Kind, descriptor.Category,
                     Reason: record.Reason);
             }
@@ -638,7 +644,8 @@ public sealed class ActionPipeline(
             ClearReserves(record);
             record.State = OperationState.InTransit;
             record.Result = dispatched.Result;
-            record.InTransitDeadline = _clock.NowMilliseconds + _options.RemoteTimeoutMilliseconds;
+            record.InTransitDeadline = dispatched.TransportOwnsCompletion ? long.MaxValue
+                : _clock.NowMilliseconds + _options.RemoteTimeoutMilliseconds;
             StartCooldown(prepared.Context.Principal, descriptor);
             return new ActionOutcome(ActionStatus.Accepted, operationId, descriptor.Kind, descriptor.Category,
                 Result: dispatched.Result);
@@ -651,7 +658,7 @@ public sealed class ActionPipeline(
             ClearReserves(record);
             record.State = OperationState.Failed;
             record.Reason = executed.Reason ?? executed.Status.ToString();
-            record.CompletedAt = _clock.NowMilliseconds;
+            RememberCompletion(record, _clock.NowMilliseconds);
             return new ActionOutcome(executed.Status, operationId, descriptor.Kind, descriptor.Category,
                 Reason: record.Reason);
         }
@@ -660,7 +667,7 @@ public sealed class ActionPipeline(
         ClearReserves(record);
         record.State = OperationState.Committed;
         record.Result = executed.Result;
-        record.CompletedAt = _clock.NowMilliseconds;
+        RememberCompletion(record, _clock.NowMilliseconds);
         StartCooldown(prepared.Context.Principal, descriptor);
         return new ActionOutcome(ActionStatus.Committed, operationId, descriptor.Kind, descriptor.Category,
             Result: executed.Result);
@@ -684,11 +691,12 @@ public sealed class ActionPipeline(
         {
             ActionStatus.Committed or ActionStatus.Ok => OperationState.Committed,
             ActionStatus.Cancelled => OperationState.Cancelled,
+            ActionStatus.UnknownOutcome => OperationState.UnknownOutcome,
             _ => OperationState.Failed
         };
         record.Reason = reason;
         record.Result = result ?? record.Result;
-        record.CompletedAt = _clock.NowMilliseconds;
+        RememberCompletion(record, _clock.NowMilliseconds);
         return new ActionOutcome(status, id, kind, category, Reason: reason, Result: record.Result);
     }
 
@@ -705,7 +713,7 @@ public sealed class ActionPipeline(
                 continue;
             record.State = OperationState.UnknownOutcome;
             record.Reason = "unknown_outcome";
-            record.CompletedAt = nowMilliseconds;
+            RememberCompletion(record, nowMilliseconds);
             expired++;
         }
         return expired;
@@ -722,18 +730,15 @@ public sealed class ActionPipeline(
     {
         ArgumentNullException.ThrowIfNull(prepared);
         var descriptor = prepared.Action.Descriptor;
-        if (_operations.TryGetValue(prepared.OperationId.Value, out var record) &&
-            record.State is OperationState.Committed or OperationState.Completed)
+        if (!_operations.TryGetValue(prepared.OperationId.Value, out var record) ||
+            record.State != OperationState.Preparing)
             return new ActionOutcome(ActionStatus.InvalidState, prepared.OperationId, descriptor.Kind,
-                descriptor.Category, Reason: "already_committed");
+                descriptor.Category, Reason: "not_prepared");
         ReleaseReserves(prepared);
-        if (record is not null)
-        {
-            ClearReserves(record);
-            record.State = OperationState.Cancelled;
-            record.Reason = reason ?? "cancelled";
-            record.CompletedAt = _clock.NowMilliseconds;
-        }
+        ClearReserves(record);
+        record.State = OperationState.Cancelled;
+        record.Reason = reason ?? "cancelled";
+        RememberCompletion(record, _clock.NowMilliseconds);
         _prepared.Remove((prepared.PrepareExpiresAtMilliseconds, prepared.OperationId.Value));
         return new ActionOutcome(ActionStatus.Cancelled, prepared.OperationId, descriptor.Kind, descriptor.Category,
             Reason: reason ?? "cancelled");
@@ -752,7 +757,7 @@ public sealed class ActionPipeline(
             ReclaimReserves(record);
             record.State = OperationState.Cancelled;
             record.Reason = "prepare_timeout";
-            record.CompletedAt = nowMilliseconds;
+            RememberCompletion(record, nowMilliseconds);
             expired++;
         }
         return expired;
@@ -769,7 +774,28 @@ public sealed class ActionPipeline(
             ReclaimReserves(record);
             record.State = OperationState.Cancelled;
             record.Reason = reason;
-            record.CompletedAt = _clock.NowMilliseconds;
+            RememberCompletion(record, _clock.NowMilliseconds);
+            cancelled++;
+        }
+        return cancelled;
+    }
+
+    /// <summary>
+    /// Cancels prepared work owned by one operator session only. Grants or operations of the same principal
+    /// from another source are untouched (D-033 session boundary).
+    /// </summary>
+    public int CancelSession(PrincipalId principal, long operatorSession, string reason)
+    {
+        var cancelled = 0;
+        foreach (var record in _operations.Values.ToArray())
+        {
+            if (record.Principal != principal || record.OperatorSession != operatorSession ||
+                record.State != OperationState.Preparing)
+                continue;
+            ReclaimReserves(record);
+            record.State = OperationState.Cancelled;
+            record.Reason = reason;
+            RememberCompletion(record, _clock.NowMilliseconds);
             cancelled++;
         }
         return cancelled;
@@ -786,43 +812,29 @@ public sealed class ActionPipeline(
             ReclaimReserves(record);
             record.State = OperationState.Cancelled;
             record.Reason = reason;
-            record.CompletedAt = _clock.NowMilliseconds;
+            RememberCompletion(record, _clock.NowMilliseconds);
             cancelled++;
         }
         return cancelled;
     }
 
     /// <summary>
-    /// Closes the work one revoked grant authorized (SVC-003, AT-08). Prepared operations lose their holds
-    /// and their window at once; operations already dispatched are marked cancelled so a late confirmation
-    /// cannot be credited as a success. The transport may still have delivered the command — the target
-    /// keeps its own authoritative checks — but the origin no longer has a right that could justify it, and
-    /// its outcome is never reported as committed.
+    /// Closes preparations authorized by the revoked grant. The transport owns dispatched operations.
     /// </summary>
-    public int CancelRevoked(PrincipalId subject, HostId target, string reason)
+    public int CancelRevoked(GrantId grant, string reason)
     {
-        if (subject.IsNone || target.IsNone)
+        if (grant.IsNone)
             return 0;
         var cancelled = 0;
         foreach (var record in _operations.Values.ToArray())
         {
-            if (record.Principal != subject || record.TargetHost != target)
+            if (record.State != OperationState.Preparing || record.PreparedGrant != grant)
                 continue;
-            switch (record.State)
-            {
-                case OperationState.Preparing:
-                    ReclaimReserves(record);
-                    _prepared.Remove((record.PrepareExpiresAt, record.Id.Value));
-                    break;
-                case OperationState.InTransit:
-                    // The reserves were already spent at dispatch; only the outcome is still open.
-                    break;
-                default:
-                    continue;
-            }
+            ReclaimReserves(record);
+            _prepared.Remove((record.PrepareExpiresAt, record.Id.Value));
             record.State = OperationState.Cancelled;
             record.Reason = reason;
-            record.CompletedAt = _clock.NowMilliseconds;
+            RememberCompletion(record, _clock.NowMilliseconds);
             cancelled++;
         }
         return cancelled;
@@ -831,6 +843,10 @@ public sealed class ActionPipeline(
     /// <summary>The principal that started an operation, or none when it is not this runtime's.</summary>
     public PrincipalId OwnerOf(OperationId id) =>
         _operations.TryGetValue(id.Value, out var record) ? record.Principal : PrincipalId.None;
+
+    public bool WaitingOnTransport(OperationId id) =>
+        _operations.TryGetValue(id.Value, out var record) &&
+        record.State == OperationState.InTransit && record.InTransitDeadline == long.MaxValue;
 
     public ActionOutcome? Operation(OperationId id)
     {
@@ -841,19 +857,16 @@ public sealed class ActionPipeline(
     }
 
     /// <summary>Bounded history, newest first, for the events tab.</summary>
-    public ActionOutcome[] Recent(int limit)
+    public ActionOutcome[] Recent(int limit, PrincipalId owner = default, long? operatorSession = null)
     {
-        var count = Math.Min(Math.Max(limit, 0), _operations.Count);
-        var result = new ActionOutcome[count];
-        var index = 0;
-        foreach (var record in _operations.Values.OrderByDescending(record => record.Id.Value))
-        {
-            if (index >= count)
-                break;
-            result[index++] = new ActionOutcome(MapState(record.State), record.Id, record.Descriptor.Kind,
-                record.Descriptor.Category, Reason: record.Reason, Result: record.Result);
-        }
-        return result;
+        return _operations.Values
+            .Where(record => (owner.IsNone || record.Principal == owner) &&
+                (!operatorSession.HasValue || record.OperatorSession == operatorSession.Value))
+            .OrderByDescending(record => record.ProgressOrder)
+            .Take(limit)
+            .Select(record => new ActionOutcome(MapState(record.State), record.Id, record.Descriptor.Kind,
+                record.Descriptor.Category, Reason: record.Reason, Result: record.Result))
+            .ToArray();
     }
 
     /// <summary>
@@ -861,16 +874,17 @@ public sealed class ActionPipeline(
     /// A request to a host the observer may not see is still its own request, so it is reported to its owner
     /// and to nobody else (§15.3).
     /// </summary>
-    public ActionTrace[] RecentTraces(PrincipalId principal, int limit)
+    public ActionTrace[] RecentTraces(PrincipalId principal, int limit, long? operatorSession = null)
     {
         if (principal.IsNone || limit <= 0)
             return [];
         var result = new List<ActionTrace>(Math.Min(limit, 32));
-        foreach (var record in _operations.Values.OrderByDescending(record => record.Id.Value))
+        foreach (var record in _operations.Values.OrderByDescending(record => record.ProgressOrder))
         {
             if (result.Count >= limit)
                 break;
-            if (record.Principal != principal)
+            if (record.Principal != principal ||
+                (operatorSession.HasValue && record.OperatorSession != operatorSession.Value))
                 continue;
             result.Add(new ActionTrace(record.Id, record.Descriptor.Kind, record.Descriptor.Category,
                 MapState(record.State), record.ExecutionHost, record.TargetHost, record.CreatedAt,
@@ -961,35 +975,49 @@ public sealed class ActionPipeline(
 
     private void Record(OperationId id, ActionDescriptor descriptor, in ActionRequest request, string digest,
         OperationState state, string? reason, ReservationId computeReservation = default,
-        ReservationId memoryReservation = default, long prepareExpiresAt = 0)
+        ReservationId memoryReservation = default, long prepareExpiresAt = 0, GrantId preparedGrant = default)
     {
-        _operations[id.Value] = new OperationRecord(id, descriptor, request, digest, _clock.NowMilliseconds)
+        var now = _clock.NowMilliseconds;
+        var record = new OperationRecord(id, descriptor, request, digest, now)
         {
             State = state,
             Reason = reason,
+            PreparedGrant = preparedGrant,
             ComputeReservation = computeReservation,
             MemoryReservation = memoryReservation,
-            PrepareExpiresAt = prepareExpiresAt
+            PrepareExpiresAt = prepareExpiresAt,
+            ProgressOrder = ++_progressOrder
         };
+        _operations[id.Value] = record;
+        _idempotency[(request.Principal.Value, request.IdempotencyKey)] = id.Value;
+        if (state == OperationState.Failed)
+            RememberCompletion(record, now);
     }
 
-    private void EvictOldestOperation()
+    private void RememberCompletion(OperationRecord record, long now)
     {
-        ulong oldest = 0;
-        foreach (var id in _operations.Keys)
-            if (oldest == 0 || id < oldest)
-                oldest = id;
-        if (oldest == 0 || !_operations.Remove(oldest, out var evicted))
-            return;
+        record.CompletedAt = now;
+        record.ProgressOrder = ++_progressOrder;
+        _finishedOrder.Enqueue(record.Id.Value);
+    }
+
+    private bool TryEvictFinishedOperation()
+    {
+        if (!_finishedOrder.TryDequeue(out var oldest))
+            return false;
+
+        var evicted = _operations[oldest];
+        _operations.Remove(oldest);
         _idempotency.Remove((evicted.Principal.Value, evicted.IdempotencyKey));
-        // A retired key is remembered for as long as the window allows. When the set is full the OLDEST entry
-        // goes, never the whole set: forgetting everything at once would make every ancient key look new.
-        if (_retired.Count >= _options.MaxRetiredIdempotencyKeys)
-            _retired.Remove(OldestRetired());
-        _retired.Add((evicted.Principal.Value, evicted.IdempotencyKey));
-        _retiredOrder.Enqueue((evicted.Principal.Value, evicted.IdempotencyKey));
-        while (_retiredOrder.Count > _options.MaxRetiredIdempotencyKeys * 2)
-            _retiredOrder.Dequeue();
+        if (_options.MaxRetiredIdempotencyKeys > 0)
+        {
+            if (_retired.Count >= _options.MaxRetiredIdempotencyKeys)
+                _retired.Remove(_retiredOrder.Dequeue());
+            var key = (evicted.Principal.Value, evicted.IdempotencyKey);
+            _retired.Add(key);
+            _retiredOrder.Enqueue(key);
+        }
+        return true;
     }
 
     /// <summary>
@@ -1008,28 +1036,13 @@ public sealed class ActionPipeline(
         return check.Allowed ? AuthorizationStatus.Ok : check.Status;
     }
 
-    /// <summary>The key that has been retired longest, used when the window is full.</summary>
-    private (ulong Principal, string Key) OldestRetired()
-    {
-        while (_retiredOrder.Count > 0)
-        {
-            var candidate = _retiredOrder.Dequeue();
-            if (_retired.Contains(candidate))
-                return candidate;
-        }
-        // The order queue lost track (it is bounded): fall back to an arbitrary entry rather than growing.
-        foreach (var key in _retired)
-            return key;
-        return default;
-    }
-
     private static string CooldownKey(PrincipalId principal, ActionDescriptor descriptor) =>
         $"{principal.Value}|{descriptor.CooldownGroup}";
 
     private static string DigestOf(in ActionRequest request, ActionDescriptor descriptor, string contentDigest)
     {
         var text = string.Create(CultureInfo.InvariantCulture,
-            $"{request.Principal.Value}|{descriptor.Id}|{descriptor.Version}|{request.ExecutionHost.Value}|{request.TargetHost.Value}|{contentDigest}");
+            $"{request.Principal.Value}|{descriptor.Id}|{descriptor.Version}|{request.OperatorSession}|{request.ExecutionHost.Value}|{request.OriginHost.Value}|{request.TargetHost.Value}|{contentDigest}");
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
     }
 
@@ -1072,20 +1085,25 @@ public sealed class ActionPipeline(
         public bool Knows(PrincipalId principal, HostId host, KnowledgeLevel level) =>
             pipeline._knowledge?.Holds(principal, host, level) ?? false;
 
-        public HostSnapshot[] VisibleHosts(PrincipalId principal, int limit)
+        public HostSnapshot[] VisibleHosts(PrincipalId principal, int limit, HostId origin = default, int radius = 0)
         {
             if (principal.IsNone || limit <= 0)
                 return [];
             // The registry is asked for a bounded page; each candidate is then checked against the same
             // authority that guards a direct call, so a filtered list and a refused call always agree.
-            var candidates = pipeline._hosts.All(Math.Min(limit * 4, 1_024));
-            var visible = new List<HostSnapshot>(Math.Min(limit, candidates.Length));
+            var network = !origin.IsNone ? pipeline._hops as IHostNeighborhood : null;
+            var candidates = network is not null
+                ? pipeline._hosts.InNeighborhood(network.ReachableNodes(origin, radius))
+                : pipeline._hosts.All(Math.Min(limit * 4, 1_024));
+            var visible = new List<HostSnapshot>(limit);
             foreach (var host in candidates)
             {
                 if (visible.Count >= limit)
                     break;
                 var profile = host.Security?.Profile ?? SecurityProfile.Standard;
-                if (pipeline._authority.Authorize(principal, host.Id, CapabilityCategory.Discovery, null, profile).Allowed)
+                if (host.Available &&
+                    pipeline._authority.Authorize(principal, host.Id, CapabilityCategory.Discovery, null, profile).Allowed &&
+                    (network?.CanDiscover(principal, host) ?? true))
                     visible.Add(host);
             }
             return visible.ToArray();

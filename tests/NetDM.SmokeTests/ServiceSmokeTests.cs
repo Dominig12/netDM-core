@@ -22,6 +22,13 @@ static class ServiceSmokeTests
         CheckBounds();
         CheckOutboxBackpressure();
         CheckCommands();
+        CheckLostAcknowledgement();
+        CheckTrustedPresentation();
+        CheckOperationReclamation();
+        CheckScopedEffectIntents();
+        CheckScopedEffectSenders();
+        CheckScopedEffectReclamation();
+        CheckRetiredOperationHistory();
         CheckCameraOperationRetention();
         CheckPoliciesAndDiscovery();
         CheckTelemetrySnapshot();
@@ -409,6 +416,12 @@ static class ServiceSmokeTests
         Check(services.TakeHostCommands(8).Length == 0 &&
             services.Operation(console, unreachable.Operation!.OperationId).Operation!.Outcome == CommandOutcome.NotApplied,
             "no route, no purchase");
+
+        Check(services.InvokeScoped(console, "research.srv1", "research", 1, "purchase-key", request, 30,
+            PacketTrafficClass.Interactive).Status == ServiceStatus.Ok, "scope: Host-provided command admitted");
+        stand.Settle();
+        Check(services.TakeHostCommands(8) is [{ IdempotencyKey: "purchase-key" }],
+            "scope: the provider receives the original business key");
     }
 
     private static readonly JsonElement PowerOn = Json("""{"on":true}""");
@@ -531,6 +544,388 @@ static class ServiceSmokeTests
                 ServiceStatus.Ok, "within quota");
         Check(services.Invoke(console, "pump-1", "set_power", "busy-3", PowerOn, 30, PacketTrafficClass.Interactive).Status ==
             ServiceStatus.Busy, "initiator quota");
+    }
+
+    /// <summary>
+    /// NET-020: the real trusted-command path. Revocation before the first delivery_poll presentation yields
+    /// zero items and NotApplied; revocation after presentation suppresses replay but accepts the original ACK.
+    /// A lost ACK becomes Unknown, and a settled outcome never changes later.
+    /// </summary>
+    private static void CheckTrustedPresentation()
+    {
+        var stand = new Stand();
+        var services = stand.Services;
+        var operatorEndpoint = new EndpointKey("trusted-op", 1);
+        var door = new EndpointKey("trusted-door", 1);
+        Check(services.AttachEndpoint(operatorEndpoint, new NodeId(1)) == ServiceStatus.Ok, "trusted: attach operator");
+        Check(services.AttachEndpoint(door, new NodeId(3)) == ServiceStatus.Ok, "trusted: attach door");
+        Check(services.RegisterService(door, "door-trusted", "machine.door", "machine.door_set", 1, 0) ==
+            ServiceStatus.Ok, "trusted: register door");
+        var stateOpen = Json("""{"state":"open"}""");
+        var stateResult = Json("""{"state":"open","changed":true}""");
+
+        // Revoke before the first page: the transport delivered it, but Poll cannot present it.
+        var earlyPermit = new TrustedCommandPermit("trusted-actor", new NodeId(1), new NodeId(3),
+            stand.Tick + 1_000, 1);
+        var early = services.InvokeTrusted(operatorEndpoint, "door-trusted", "netrun_control", "trusted-early",
+            stateOpen, earlyPermit);
+        Check(early.Status == ServiceStatus.Ok, "trusted: early command accepted");
+        stand.Settle();
+        earlyPermit.Revoke();
+        Check(services.Poll(0, 64, 65_536).Items.Length == 0, "trusted: revoked before presentation is hidden");
+        Check(services.Operation(operatorEndpoint, early.Operation!.OperationId).Operation is
+            { Outcome: CommandOutcome.NotApplied, OutcomeReason: "access_revoked" },
+            "trusted: revoke before the page is a known non-effect");
+
+        // Revoke after the page: the item was presented, replay is suppressed, and its ACK stays authoritative.
+        var latePermit = new TrustedCommandPermit("trusted-actor", new NodeId(1), new NodeId(3),
+            stand.Tick + 1_000, 1);
+        var late = services.InvokeTrusted(operatorEndpoint, "door-trusted", "netrun_control", "trusted-late",
+            stateOpen, latePermit);
+        Check(late.Status == ServiceStatus.Ok, "trusted: late command accepted");
+        stand.Settle();
+        var page = services.Poll(0, 64, 65_536);
+        var presented = page.Items.Single(item => item.Kind == "command" && item.Recipient == "trusted-door");
+        var retriedPage = services.Poll(0, 64, 65_536);
+        Check(retriedPage.Items is [var replay] && replay.DeliveryId == presented.DeliveryId &&
+            retriedPage.NextSequence == page.NextSequence, "trusted: recover a lost page using the same delivery ID and cursor");
+        latePermit.Revoke();
+        Check(services.Poll(0, 64, 65_536).Items.Length == 0, "trusted: revoke suppresses replay at the original cursor");
+        Check(services.Acknowledge(presented.DeliveryId, true, null, stateResult).Status == ServiceStatus.Ok,
+            "trusted: ACK of the presented command is accepted after revoke");
+        Check(services.Operation(operatorEndpoint, late.Operation!.OperationId).Operation!.Outcome ==
+            CommandOutcome.Applied, "trusted: the ACK records the applied effect");
+        stand.Settle();
+        Check(services.Acknowledge(Inbox(stand, "trusted-op", "result").Single().DeliveryId, true, null).Status ==
+            ServiceStatus.Ok, "trusted: the result leg is acknowledged");
+        Check(services.Operation(operatorEndpoint, late.Operation!.OperationId).Operation!.Result == ResultLeg.Delivered,
+            "trusted: the initiator owns the delivered result");
+
+        // Presented without an ACK: Unknown, never a silent retry; a late ACK cannot change history.
+        var lostPermit = new TrustedCommandPermit("trusted-actor", new NodeId(1), new NodeId(3),
+            stand.Tick + 2_000, 1);
+        var lost = services.InvokeTrusted(operatorEndpoint, "door-trusted", "netrun_control", "trusted-lost",
+            stateOpen, lostPermit);
+        Check(lost.Status == ServiceStatus.Ok, "trusted: lost-ack command accepted");
+        stand.Settle();
+        var lostPage = services.Poll(0, 64, 65_536);
+        var lostItem = lostPage.Items.Single(item => item.Kind == "command" && item.Recipient == "trusted-door");
+        stand.Tick += 700;
+        stand.Advance(1);
+        Check(services.Poll(lostPage.NextSequence, 64, 65_536).Items.Length == 0 &&
+            services.Delivery(lostItem.DeliveryId) is { State: DeliveryState.Unknown, Reason: "ack_timeout" },
+            "trusted: a presented command without ACK becomes Unknown");
+        Check(services.Operation(operatorEndpoint, lost.Operation!.OperationId).Operation is
+            { Outcome: CommandOutcome.Unknown, OutcomeReason: "ack_timeout" },
+            "trusted: the lost ACK stays an unknown effect");
+        var lateAck = services.Acknowledge(lostItem.DeliveryId, true, null, stateResult);
+        Check(lateAck.Status == ServiceStatus.Duplicate && lateAck.Delivery!.State == DeliveryState.Unknown,
+            "trusted: a late ACK cannot turn Unknown into Applied");
+
+        var settledId = late.Operation!.OperationId;
+        stand.Tick += 2_000;
+        services.Advance();
+        var (settled, resultJson) = services.TrustedOperation(settledId, latePermit);
+        Check(settled is { Outcome: CommandOutcome.Applied, Result: ResultLeg.Delivered } && resultJson is not null,
+            "trusted: the Host can still read a settled receipt after its window");
+        services.ReleaseTrustedOperation(settledId, latePermit);
+        stand.Tick += 2_000;
+        services.Advance();
+        Check(services.TrustedOperation(settledId, latePermit).Operation is null,
+            "trusted: the receipt is reclaimable after the Host releases it");
+    }
+
+    private static void CheckRetiredOperationHistory()
+    {
+        var stand = new Stand(new ServiceRuntimeOptions(MaxOperations: 1, TerminalOperationRetentionTicks: 10,
+            MaxRetiredOperationKeys: 1));
+        var services = stand.Services;
+        var console = new EndpointKey("retired-console", 1);
+        var pump = new EndpointKey("retired-pump", 1);
+        Check(services.AttachEndpoint(console, new NodeId(1)) == ServiceStatus.Ok, "retired: attach console");
+        Check(services.AttachEndpoint(pump, new NodeId(3)) == ServiceStatus.Ok, "retired: attach pump");
+        Check(services.RegisterService(pump, "retired-pump", "machine.control", "machine.power_state", 1, 0) ==
+            ServiceStatus.Ok, "retired: register pump");
+
+        foreach (var key in new[] { "retired-first", "retired-second" })
+        {
+            Check(services.Invoke(console, "retired-pump", "set_power", key, PowerOn, 30,
+                PacketTrafficClass.Interactive).Status == ServiceStatus.Ok, "retired: command admitted");
+            stand.Settle();
+            var command = Inbox(stand, "retired-pump", "command").Single();
+            Check(services.Acknowledge(command.DeliveryId, true, null, StateOn).Status == ServiceStatus.Ok,
+                "retired: command applied");
+            stand.Settle();
+            var result = Inbox(stand, "retired-console", "result").Single();
+            Check(services.Acknowledge(result.DeliveryId, true, null).Status == ServiceStatus.Ok,
+                "retired: result received");
+            stand.Tick += 20;
+            services.Advance();
+        }
+
+        Check(services.Invoke(console, "retired-pump", "set_power", "retired-first", PowerOn, 30,
+            PacketTrafficClass.Interactive).Status == ServiceStatus.Unknown,
+            "retired: a full history still forbids replay of the first effect");
+        Check(services.Invoke(console, "retired-pump", "set_power", "retired-second", PowerOn, 30,
+            PacketTrafficClass.Interactive).Status == ServiceStatus.Duplicate,
+            "retired: keep the receipt when there is no room for its replay marker");
+        Check(services.Capture() is { RetiredOperationKeys: 1, Operations: 1, PendingSubmissions: 0 },
+            "retired: marker capacity and operation capacity both remain bounded");
+    }
+
+    /// <summary>
+    /// NET-020: a command presented to DM but never acknowledged must become an authoritative Unknown outcome,
+    /// never a silent retry. A late ACK after the window is a duplicate and cannot change the recorded outcome.
+    /// </summary>
+    private static void CheckLostAcknowledgement()
+    {
+        var stand = new Stand();
+        var services = stand.Services;
+        var console = new EndpointKey("console-lost", 1);
+        var pump = new EndpointKey("pump-lost", 1);
+        Check(services.AttachEndpoint(console, new NodeId(1)) == ServiceStatus.Ok, "lost-ack: attach console");
+        Check(services.AttachEndpoint(pump, new NodeId(3)) == ServiceStatus.Ok, "lost-ack: attach pump");
+        Check(services.RegisterService(pump, "pump-lost", "machine.control", "machine.power_state", 1, 0) ==
+            ServiceStatus.Ok, "lost-ack: register pump");
+        var invoked = services.Invoke(console, "pump-lost", "set_power", "lost-ack", PowerOn, 30,
+            PacketTrafficClass.Interactive);
+        Check(invoked.Status == ServiceStatus.Ok, "lost-ack: accepted");
+        stand.Settle();
+        var command = Inbox(stand, "pump-lost", "command").Single();
+        Check(services.Delivery(command.DeliveryId)!.State == DeliveryState.TransportDelivered,
+            "lost-ack: the command was presented to DM");
+        stand.Tick += 700;
+        stand.Advance(1);
+        Check(services.Poll(0, 64, 65_536).Items.Length == 0 &&
+            services.Delivery(command.DeliveryId) is { State: DeliveryState.Unknown, Reason: "ack_timeout" },
+            "lost-ack: an unacknowledged command becomes Unknown");
+        Check(services.Operation(console, invoked.Operation!.OperationId).Operation is
+            { Outcome: CommandOutcome.Unknown, OutcomeReason: "ack_timeout" },
+            "lost-ack: the operation records Unknown, not NotApplied");
+        var late = services.Acknowledge(command.DeliveryId, true, null, StateOn);
+        Check(late.Status == ServiceStatus.Duplicate && late.Delivery!.State == DeliveryState.Unknown,
+            "lost-ack: a late ACK cannot apply an already-unknown command");
+    }
+
+    /// <summary>
+    /// NET-018: terminal operations free their capacity after the receipt window once live legs and discovery
+    /// memos are gone. A retried key becomes retired instead of creating a second effect.
+    /// </summary>
+    private static void CheckOperationReclamation()
+    {
+        var stand = new Stand(new ServiceRuntimeOptions(MaxOperations: 2, MaxActiveOperationsPerEndpoint: 2,
+            TerminalOperationRetentionTicks: 10));
+        var services = stand.Services;
+        var console = new EndpointKey("reclaim-console", 1);
+        var pump = new EndpointKey("reclaim-pump", 1);
+        Check(services.AttachEndpoint(console, new NodeId(1)) == ServiceStatus.Ok, "reclaim: attach console");
+        Check(services.AttachEndpoint(pump, new NodeId(3)) == ServiceStatus.Ok, "reclaim: attach pump");
+        Check(services.RegisterService(pump, "reclaim-pump", "machine.control", "machine.power_state", 1, 0) ==
+            ServiceStatus.Ok, "reclaim: register pump");
+
+        var first = services.Invoke(console, "reclaim-pump", "set_power", "reclaim-1", PowerOn, 30,
+            PacketTrafficClass.Interactive);
+        var second = services.Invoke(console, "reclaim-pump", "set_power", "reclaim-2", PowerOn, 30,
+            PacketTrafficClass.Interactive);
+        Check(first.Status == ServiceStatus.Ok && second.Status == ServiceStatus.Ok, "reclaim: two operations fit");
+        stand.Settle();
+        foreach (var command in Inbox(stand, "reclaim-pump", "command"))
+            Check(services.Acknowledge(command.DeliveryId, true, null, StateOn).Status == ServiceStatus.Ok,
+                "reclaim: command applied");
+        stand.Settle();
+        foreach (var result in Inbox(stand, "reclaim-console", "result"))
+            Check(services.Acknowledge(result.DeliveryId, true, null).Status == ServiceStatus.Ok,
+                "reclaim: result acknowledged");
+        Check(services.Capture().Operations == 2, "reclaim: both terminal receipts are retained in the window");
+        Check(services.Invoke(console, "reclaim-pump", "set_power", "reclaim-3", PowerOn, 30,
+            PacketTrafficClass.Interactive).Status == ServiceStatus.LimitExceeded,
+            "reclaim: the small quota is full while receipts are in the window");
+
+        stand.Tick += 20;
+        services.Advance();
+        var counters = services.Capture();
+        Check(counters.Operations == 0 && counters.ReclaimedOperations == 2,
+            "reclaim: terminal receipts are freed after the window");
+        var third = services.Invoke(console, "reclaim-pump", "set_power", "reclaim-3", PowerOn, 30,
+            PacketTrafficClass.Interactive);
+        Check(third.Status == ServiceStatus.Ok, "reclaim: capacity is replenished without a session reset");
+        Check(services.Invoke(console, "reclaim-pump", "set_power", "reclaim-1", PowerOn, 30,
+            PacketTrafficClass.Interactive).Status == ServiceStatus.Unknown,
+            "reclaim: a retired key is unknown and never repeats the effect");
+        Check(services.Operation(console, first.Operation!.OperationId).Operation is null,
+            "reclaim: the old receipt is gone after the window");
+
+        // A live result leg keeps its operation even after the retention window.
+        var live = services.Invoke(console, "reclaim-pump", "set_power", "reclaim-live", PowerOn, 30,
+            PacketTrafficClass.Interactive);
+        stand.Settle();
+        var liveCommand = Inbox(stand, "reclaim-pump", "command")
+            .Single(item => item.OperationId == live.Operation!.OperationId);
+        Check(services.Acknowledge(liveCommand.DeliveryId, true, null, StateOn).Status == ServiceStatus.Ok,
+            "reclaim: live command applied");
+        stand.Tick += 20;
+        services.Advance();
+        Check(services.Operation(console, live.Operation!.OperationId).Operation is not null,
+            "reclaim: an in-transit result leg pins the receipt");
+        stand.Settle();
+        foreach (var result in Inbox(stand, "reclaim-console", "result"))
+            services.Acknowledge(result.DeliveryId, true, null);
+        stand.Tick += 20;
+        services.Advance();
+        Check(services.Operation(console, live.Operation!.OperationId).Operation is null,
+            "reclaim: the receipt is freed after its result leg ends");
+
+        var scan = services.Discover(console, "machine.control", "reclaim-scan", PacketTrafficClass.Interactive);
+        Check(scan is { Status: ServiceStatus.Ok, Operations: [_] }, "reclaim: the discovery starts one probe");
+        stand.Settle();
+        var descriptor = Inbox(stand, "reclaim-console", "result").Single();
+        Check(services.Acknowledge(descriptor.DeliveryId, true, null).Status == ServiceStatus.Ok,
+            "reclaim: the discovery result is received");
+        stand.Tick += 20;
+        services.Advance();
+        var memo = services.Discover(console, "machine.control", "reclaim-scan", PacketTrafficClass.Interactive);
+        Check(memo.Status == ServiceStatus.Duplicate && memo.Operations.SequenceEqual(scan.Operations) &&
+            services.Operation(console, scan.Operations[0]).Operation is not null,
+            "reclaim: a live scan memo keeps the original operation");
+        stand.Tick += 300;
+        services.Advance();
+        Check(services.Operation(console, scan.Operations[0]).Operation is null,
+            "reclaim: the probe receipt is freed after the memo expires");
+        var freshScan = services.Discover(console, "machine.control", "reclaim-scan", PacketTrafficClass.Interactive);
+        Check(freshScan is { Status: ServiceStatus.Ok, Operations: [var freshId] } && freshId != scan.Operations[0],
+            "reclaim: a read-only scan key can start a fresh scan after the window");
+    }
+
+    /// <summary>
+    /// D-034: a scoped effect compares validated intent fields. A replay returns the original operation.
+    /// </summary>
+    private static void CheckScopedEffectIntents()
+    {
+        var stand = new Stand(new ServiceRuntimeOptions(EffectIntentWindow: 2));
+        var services = stand.Services;
+        var console = new EndpointKey("scope-console", 1);
+        var pump = new EndpointKey("scope-pump", 1);
+        Check(services.AttachEndpoint(console, new NodeId(1)) == ServiceStatus.Ok, "scope: attach console");
+        Check(services.AttachEndpoint(pump, new NodeId(3)) == ServiceStatus.Ok, "scope: attach pump");
+        Check(services.RegisterService(pump, "scope-pump", "machine.control", "machine.power_state", 1, 0) ==
+            ServiceStatus.Ok, "scope: register pump");
+        Check(services.RegisterService(pump, "scope-other", "machine.control", "machine.power_state", 1, 0) ==
+            ServiceStatus.Ok, "scope: register a second target");
+        var args = PowerOn;
+
+        var first = services.InvokeScoped(console, "scope-pump", "set_power", 1, "command-key", args, 30,
+            PacketTrafficClass.Interactive);
+        Check(first.Status == ServiceStatus.Ok, "scope: first sequence accepted");
+        var replay = services.InvokeScoped(console, "scope-pump", "set_power", 1, "command-key", args, 30,
+            PacketTrafficClass.Interactive);
+        Check(replay.Status == ServiceStatus.Duplicate &&
+            replay.Operation!.OperationId == first.Operation!.OperationId,
+            "scope: a replay returns the original operation");
+        Check(services.InvokeScoped(console, "scope-pump", "set_power", 1, "command-key", PowerOff, 30,
+            PacketTrafficClass.Interactive).Status == ServiceStatus.IdempotencyConflict,
+            "scope: changed arguments under the same number conflict");
+        Check(services.InvokeScoped(console, "scope-other", "set_power", 1, "command-key", args, 30,
+            PacketTrafficClass.Interactive).Status == ServiceStatus.IdempotencyConflict,
+            "scope: changing the destination conflicts under the same number");
+        Check(services.InvokeScoped(console, "scope-pump", "set_power", 1, "another-key", args, 30,
+            PacketTrafficClass.Interactive).Status == ServiceStatus.IdempotencyConflict,
+            "scope: changing a provider business key conflicts under the same number");
+        Check(services.InvokeScoped(console, "scope-pump", "set_power", 0, "command-key", args, 30,
+            PacketTrafficClass.Interactive).Status == ServiceStatus.InvalidRequest,
+            "scope: sequence zero is invalid");
+        var third = services.InvokeScoped(console, "scope-pump", "set_power", 3, "command-key", args, 30,
+            PacketTrafficClass.Interactive);
+        Check(third.Status == ServiceStatus.Ok, "scope: a skipped number is accepted");
+        Check(services.InvokeScoped(console, "scope-pump", "set_power", 2, "command-key", args, 30,
+            PacketTrafficClass.Interactive).Status == ServiceStatus.StaleSequence,
+            "scope: a skipped value cannot be replayed later");
+        Check(services.InvokeScoped(console, "scope-pump", "set_power", 1, "command-key", args, 30,
+            PacketTrafficClass.Interactive).Status == ServiceStatus.StaleSequence,
+            "scope: an evicted number is stale instead of a new effect");
+        Check(services.InvokeScoped(console, "scope-pump", "set_power", 4, "command-key", args, 30,
+            PacketTrafficClass.Interactive).Status == ServiceStatus.Ok,
+            "scope: the next number continues after a gap");
+    }
+
+    private static void CheckScopedEffectSenders()
+    {
+        var stand = new Stand(new ServiceRuntimeOptions(MaxEffectScopes: 2));
+        var services = stand.Services;
+        var firstSender = new EndpointKey("sender-one", 1);
+        var secondSender = new EndpointKey("sender-two", 1);
+        var thirdSender = new EndpointKey("sender-three", 1);
+        var pump = new EndpointKey("sender-pump", 1);
+        Check(services.AttachEndpoint(firstSender, new NodeId(1)) == ServiceStatus.Ok, "scope: attach first sender");
+        Check(services.AttachEndpoint(secondSender, new NodeId(1)) == ServiceStatus.Ok, "scope: attach second sender");
+        Check(services.AttachEndpoint(thirdSender, new NodeId(1)) == ServiceStatus.Ok, "scope: attach third sender");
+        Check(services.AttachEndpoint(pump, new NodeId(3)) == ServiceStatus.Ok, "scope: attach receiver");
+        Check(services.RegisterService(pump, "sender-pump", "machine.control", "machine.power_state", 1, 0) ==
+            ServiceStatus.Ok, "scope: register receiver");
+
+        var first = services.InvokeScoped(firstSender, "sender-pump", "set_power", 1, "command-key",
+            PowerOn, 30, PacketTrafficClass.Interactive);
+        Check(first.Status == ServiceStatus.Ok, "scope: the first sender starts its sequence");
+        var second = services.InvokeScoped(secondSender, "sender-pump", "set_power", 1, "command-key",
+            PowerOn, 30, PacketTrafficClass.Interactive);
+        Check(second.Status == ServiceStatus.Ok && second.Operation!.OperationId != first.Operation!.OperationId,
+            "scope: equal numbers from distinct senders admit distinct operations");
+        Check(services.InvokeScoped(thirdSender, "sender-pump", "set_power", 1, "command-key", PowerOn, 30,
+            PacketTrafficClass.Interactive).Status == ServiceStatus.LimitExceeded, "scope: the scope budget is full");
+        Check(services.AttachEndpoint(firstSender, new NodeId(2)) == ServiceStatus.Ok,
+            "scope: moving an endpoint keeps its generation");
+        Check(services.InvokeScoped(firstSender, "sender-pump", "set_power", 1, "command-key", PowerOn, 30,
+            PacketTrafficClass.Interactive).Operation?.OperationId == first.Operation!.OperationId,
+            "scope: moving the same generation preserves its original receipt");
+
+        var replacement = firstSender with { Generation = 2 };
+        Check(services.AttachEndpoint(replacement, new NodeId(1)) == ServiceStatus.Ok, "scope: replace an endpoint");
+        Check(services.InvokeScoped(firstSender, "sender-pump", "set_power", 2, "command-key", PowerOn, 30,
+            PacketTrafficClass.Interactive).Status == ServiceStatus.StaleGeneration,
+            "scope: the previous endpoint generation cannot issue an effect");
+        Check(services.InvokeScoped(replacement, "sender-pump", "set_power", 1, "command-key", PowerOn, 30,
+            PacketTrafficClass.Interactive).Status == ServiceStatus.Ok,
+            "scope: a replacement generation takes the released scope slot");
+    }
+
+    private static void CheckScopedEffectReclamation()
+    {
+        var stand = new Stand(new ServiceRuntimeOptions(MaxOperations: 1, MaxRetiredOperationKeys: 0,
+            TerminalOperationRetentionTicks: 10, EffectIntentWindow: 2));
+        var services = stand.Services;
+        var sender = new EndpointKey("scoped-reclaim-sender", 1);
+        var pump = new EndpointKey("scoped-reclaim-pump", 1);
+        Check(services.AttachEndpoint(sender, new NodeId(1)) == ServiceStatus.Ok, "scope: attach reclaim sender");
+        Check(services.AttachEndpoint(pump, new NodeId(3)) == ServiceStatus.Ok, "scope: attach reclaim receiver");
+        Check(services.RegisterService(pump, "scoped-reclaim-pump", "machine.control", "machine.power_state", 1, 0) ==
+            ServiceStatus.Ok, "scope: register reclaim receiver");
+
+        for (var sequence = 1; sequence <= 3; sequence++)
+        {
+            var accepted = services.InvokeScoped(sender, "scoped-reclaim-pump", "set_power", sequence,
+                "command-key", PowerOn, 30, PacketTrafficClass.Interactive);
+            Check(accepted.Status == ServiceStatus.Ok, "scope: the next sequence fits the replenished operation quota");
+            Check(services.InvokeScoped(sender, "scoped-reclaim-pump", "set_power", sequence + 1,
+                "command-key", PowerOn, 30, PacketTrafficClass.Interactive).Status == ServiceStatus.LimitExceeded,
+                "scope: an admission refused by quota leaves the next number available");
+            stand.Settle();
+            var command = Inbox(stand, "scoped-reclaim-pump", "command").Single();
+            Check(services.Acknowledge(command.DeliveryId, true, null, StateOn).Status == ServiceStatus.Ok,
+                "scope: reclaim command is acknowledged");
+            stand.Settle();
+            var result = Inbox(stand, "scoped-reclaim-sender", "result").Single();
+            Check(services.Acknowledge(result.DeliveryId, true, null).Status == ServiceStatus.Ok,
+                "scope: reclaim result is acknowledged");
+            stand.Tick += 20;
+            services.Advance();
+            Check(services.Capture() is { Operations: 0, RetiredOperationKeys: 0 },
+                "scope: a settled receipt is reclaimed without a legacy marker");
+            Check(services.InvokeScoped(sender, "scoped-reclaim-pump", "set_power", sequence,
+                "command-key", PowerOn, 30, PacketTrafficClass.Interactive).Status == ServiceStatus.Unknown,
+                "scope: a forgotten receipt yields Unknown without admitting the effect again");
+        }
+        Check(services.InvokeScoped(sender, "scoped-reclaim-pump", "set_power", 1, "command-key", PowerOn, 30,
+            PacketTrafficClass.Interactive).Status == ServiceStatus.StaleSequence,
+            "scope: the first number is stale after several receipt windows");
     }
 
     /// <summary>P4: a display asks the sensor for its latest sample; both legs cross the network.</summary>

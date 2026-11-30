@@ -445,11 +445,14 @@ public sealed class BenchmarkRunner(NetworkRuntime runtime,
             var tickRunner = packets is not null && options.DedicatedPacketTicks
                 ? new PacketTickRunner(packets)
                 : null;
+            // Reroutes share this executor without an exclusive delivery reserve.
+            // Background reroutes must fit even when the configured budget is small.
             await using var rerouteScheduler = packets is null ? null :
                 new PriorityWorkScheduler(new WorkSchedulerOptions(
                     Workers: options.PacketRerouteWorkers,
                     QueueCapacity: options.PacketRerouteQueueCapacity,
-                    BudgetMillisecondsPer100Ms: options.PacketRerouteCpuBudgetMs));
+                    BudgetMillisecondsPer100Ms: options.PacketRerouteCpuBudgetMs,
+                    DeliveryBudgetMillisecondsPer100Ms: 0));
             lock (_gate)
             {
                 _packets = packets;

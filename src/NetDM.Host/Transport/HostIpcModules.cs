@@ -15,6 +15,8 @@ public interface IHostIpcModule
     /// <summary>Whether the command requires an active topology, transport workers and fresh heartbeat.</summary>
     bool RequiresNetworkReady { get; }
 
+    void OpenRound(Guid round) { }
+
     HostIpcResult Execute(string operation, JsonElement? payload);
 }
 
@@ -27,11 +29,13 @@ public sealed record HostIpcResult(bool Ok, string? Error, object? Value);
 public sealed class HostIpcModuleRouter
 {
     private readonly IReadOnlyDictionary<string, IHostIpcModule> _modules;
+    private readonly IHostIpcModule[] _features;
 
     public HostIpcModuleRouter(IEnumerable<IHostIpcModule> modules)
     {
         var commands = new Dictionary<string, IHostIpcModule>(StringComparer.Ordinal);
-        foreach (var module in modules)
+        _features = modules.ToArray();
+        foreach (var module in _features)
         {
             ArgumentNullException.ThrowIfNull(module);
             foreach (var operation in module.Operations)
@@ -46,6 +50,12 @@ public sealed class HostIpcModuleRouter
 
     public bool TryGet(string operation, out IHostIpcModule module) =>
         _modules.TryGetValue(operation, out module!);
+
+    public void OpenRound(Guid round)
+    {
+        foreach (var feature in _features)
+            feature.OpenRound(round);
+    }
 }
 
 /// <summary>Research ledger control traffic: catalog, storage and incomes are not game-to-game bypasses.</summary>

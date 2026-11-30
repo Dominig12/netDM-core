@@ -47,6 +47,13 @@
 | `NETDM_RADIO_MODE` | **снят (L-5)**: режим убран вместе с теневым пилотом; параметры `-RadioMode` удалены |
 | `NETDM_CAMERA_MODE`, `NETDM_NET_IMMERSION`, `NETDM_NET_LIFE` | **реальные механизмы**, но за env-флагом; по документу должны быть конфигом раунда, а не переменной окружения |
 
+### Observatory после NET-024
+
+UI Network Observatory (`wwwroot`: `app.js`, `index.html`, `styles.css`) перенесён из `NetDM.Host` в
+`NetDM.BenchmarkHost` и отдаётся на 5080; страница рисует только синтетическую карту z=0 и benchmark-телеметрию
+(D-017). Игровой хост статические файлы не отдаёт и сохраняет read-only диагностические API. HTTP-проверка
+пары/CI (`tests/host-integration.sh`) проверяет UI на benchmark-хосте и отрицательный 404 на игровом.
+Остаток L8-4 (этап B: точная пара SHA, манифест, GitHub-прогон) — в NET-005.
 ## Дублирующий авторитет (отдельные этапы, не входят в L-1…L-8)
 
 1. **Двери:** `machine.door/set_state` → `netdm_apply_controls` пишет `locked`/`aiDisabledIdScanner`/`secondsElectrified`/`safe` напрямую, а `machine.door/control` → `apply_panel_action` делает то же через штатные проверки. Оставить один путь — штатный, дубль удалить.

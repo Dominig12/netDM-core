@@ -61,7 +61,8 @@ pwsh -File tests\host-ipc.ps1                               # живой Host п
 pwsh -File scripts\build-bluemoon-unit-dmb.ps1 -GameRepository ..\MOLOT-BlueMoon-Station -BuildDirectory TestResults\p1\game-src
 ```
 
-Весь список netDM: 20 тестов из `scripts\bluemoon-netdm-tests.txt`.
+Список герметичного профиля находится в `scripts\bluemoon-netdm-tests.txt`. Станционный `door_station`
+входит в `scripts\bluemoon-netdm-station-tests.txt`, который запускается на полной карте.
 
 ```powershell
 pwsh -File scripts\test-bluemoon-unit.ps1 -BuildDirectory TestResults\p1\game-src -BridgeDll TestResults\p3-bridge\netdm_byond.dll -TestList scripts\bluemoon-netdm-tests.txt -NetworkCameras
@@ -73,6 +74,13 @@ pwsh -File scripts\test-bluemoon-unit.ps1 -BuildDirectory TestResults\p1\game-sr
 - есть строка `clean_run.lk: True`.
 
 Логи мира лежат в `TestResults\p1\game-src\data\logs\netdm-p3\`, логи процессов — в `netdm-unit-dd.log` и `netdm-unit-host.log`.
+
+Для диагностики остановки Host добавьте `-CaptureHostDump` к `test-bluemoon-unit.ps1` или
+`repeat-live-suite.ps1`. Таймаут мира или потеря health даёт `NETDM_LIVE_ENVIRONMENT_FAILURE`. При доступном
+`dotnet-dump` runner сохраняет `netdm-host.dmp` в каталоге этого прогона до остановки процессов. В
+`netdm-unit-trace.log` health, сетевая готовность и сводка карты записаны отдельно. Ответ 503 сетевой
+готовности возможен при загрузке и восстановлении сессии. Передайте `-NetworkCameras`, чтобы повторный
+набор проверял сценарий камер с авторитетным маршрутом.
 
 Чтобы прогнать один тест, положите его путь в свой файл списка:
 
@@ -102,18 +110,25 @@ pwsh -File scripts\test-bluemoon-unit.ps1 -BuildDirectory TestResults\p1\game-sr
 
 ### Станционные тесты (полная карта)
 
+Для приёмки пары NET-005 B нужны оба профиля с точными списками ID, статусами 0 и `clean_run.lk: True`.
+Станционный список запускайте в свежем мире MetaStation без `LOWMEMORYMODE`. Тест начинает нажатия
+после публикации карты. Если все endpoint к этому моменту готовы, в отчёте `cold=0`.
+`NETDM_BRIDGE_TRACE=1` добавляет итоговый статус моста в `netdm_door_station.json`.
+`-MeasureProcess` сохраняет сэмплы памяти DreamDaemon и Host.
+
 Тесты `atmos_station`, `door_station`, `messenger_station` и `radio_station` грузят настоящую станцию. Им нужен DMB без `LOWMEMORYMODE` и конфиг карты:
 
 ```powershell
 node ..\MOLOT-BlueMoon-Station\tools\nanomaps\render.cjs --incremental     # из папки игры; один раз, картинки NanoMap
-pwsh -File scripts\build-bluemoon-unit-dmb.ps1 -GameRepository ..\MOLOT-BlueMoon-Station -BuildDirectory TestResults\p1\game-src -Defines CBT,CIBUILDING,UNIT_TEST_PROFILE_HERMETIC
-Set-Content TestResults\station-tests.txt '/datum/unit_test/netdm_observe/area_map/door_station','/datum/unit_test/netdm_observe/area_map/messenger_station','/datum/unit_test/netdm_observe/area_map/radio_station','/datum/unit_test/netdm_observe/area_map/atmos_station'
-pwsh -File scripts\test-bluemoon-unit.ps1 -BuildDirectory TestResults\p1\game-src -BridgeDll TestResults\p3-bridge\netdm_byond.dll -TestList TestResults\station-tests.txt -Map data/netdm-audit/metastation.json -TimeoutMinutes 40
+pwsh -File scripts\build-bluemoon-unit-dmb.ps1 -GameRepository ..\MOLOT-BlueMoon-Station -BuildDirectory TestResults\p1\game-station -Defines CBT,CIBUILDING,UNIT_TEST_PROFILE_HERMETIC
+$env:NETDM_BRIDGE_TRACE = '1'
+pwsh -File scripts\test-bluemoon-unit.ps1 -BuildDirectory TestResults\p1\game-station -BridgeDll TestResults\p3-bridge\netdm_byond.dll -TestList scripts\bluemoon-netdm-station-tests.txt -Map data/netdm-audit/metastation.json -CaptureHostDump -MeasureProcess -TimeoutMinutes 40
 ```
 
 `render.cjs` запускайте из папки игры: `Push-Location ..\MOLOT-BlueMoon-Station; node tools\nanomaps\render.cjs --incremental; Pop-Location`.
 
 Конфиг `data/netdm-audit/<карта>.json` создают `play-bluemoon.ps1` и аудит карт. На чистой машине сначала запустите один раз `play-bluemoon.ps1 -Map metastation` или аудит.
+Для `atmos_station`, `messenger_station` и `radio_station` укажите отдельный файл `-TestList`.
 
 ### Аудит станционных карт
 
@@ -465,6 +480,12 @@ pwsh -File deploy\bluemoon\Test-WindowsBundle.ps1 -Bundle <свежая расп
 | `NETDM_NET_IMMERSION=1` | мир | погружение через нейролинк |
 
 Ручные проверки — [чек-лист клиента BYOND и плейтеста](manual-bryond-check.ru.md).
+
+Профиль фоновой полосы NET-027 использует отдельную сборку `dotnet publish src/NetDM.Host -c Release
+-p:NetDMSchedulerProfile=true -o <выходной-каталог>`. Передайте её через `-HostDll` и включите
+`-SchedulerProfile` в `test-bluemoon-unit.ps1` для `/datum/unit_test/netdm_background_service`.
+Профильная сборка рассчитана на локальный тестовый запуск и одну партию нагрузки. Ссылки на команды,
+исходные замеры и критерии находятся в [NET-027](agent/tasks/NET-027.md).
 
 ## 10. Сцена сети в реальном браузере
 

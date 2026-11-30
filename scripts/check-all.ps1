@@ -77,6 +77,14 @@ if ($groups -contains 'host') {
             pwsh -NoProfile -File scripts/gen-ipc-contract.ps1 -Check
         }
     } { param($out) $out -match 'IPC_CONTRACT_GEN_OK' }
+    Invoke-Check 'DM shared dispatcher' {
+        if (Test-Path -LiteralPath $GameRepository) {
+            pwsh -NoProfile -File scripts/gen-dm-shared.ps1 -Check -GameRepository $GameRepository
+        }
+        else {
+            pwsh -NoProfile -File scripts/gen-dm-shared.ps1 -Check
+        }
+    } { param($out) $out -match 'DM_SHARED_GEN_OK' }
 }
 if ($groups -contains 'tgui') {
     $tgui = Join-Path $GameRepository 'tgui'
@@ -107,7 +115,7 @@ if ($groups -contains 'world') {
         param($out)
         $rows = @($out -match '^RESULT ')
         $rows | ForEach-Object { Write-Host "   $_" }
-        $rows.Count -gt 0 -and -not ($rows -match ' status=1 ') -and ($out -match 'clean_run.lk: True')
+        $LASTEXITCODE -eq 0 -and $rows.Count -gt 0 -and -not ($rows -notmatch ' status=0 ') -and ($out -contains 'clean_run.lk: True')
     }
 }
 if ($groups -contains 'load') {

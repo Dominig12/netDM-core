@@ -4,6 +4,37 @@ For framed V1 over a Windows pipe or Linux Unix socket, see the
 [integration contract and real DreamDaemon smoke commands](integration-contracts.ru.md).
 The original Windows JSON-lines development mode is documented below.
 
+In the current framed bridge candidate, the body limit is 1 MiB. Win32 lazily
+allocates a 1 MiB plus NUL answer buffer in Win32 fiber-local storage (FLS).
+The result belongs to the caller until its next ABI response or DLL unload.
+The FLS callback releases storage on caller exit or dynamic unload. Shutdown
+joins the IPC worker before closing its wake event. [Win32 FLS callback](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nc-winnt-pfls_callback_function).
+The rebuilt DLL passed the x86 ABI smoke and a 3,072-node topology in DreamDaemon.
+Exact boundary and unload tests are tracked in [NET-021](agent/tasks/NET-021.md).
+
+`native/byond/test_limits.cpp` owns the exact ABI boundary checks and needs no
+.NET host: it hosts the pipe peer itself and verifies a framed body of exactly
+1 MiB (byte-identical, NUL-terminated), observable refusal at 1 MiB + 1, the full
+4-byte length header above 64 KiB, the legacy 60 KiB limit in both directions,
+and repeated `init`/`shutdown` plus `LoadLibrary`/`FreeLibrary` cycles.
+`scripts/test-byond-bridge.ps1` runs it after the live ABI smoke.
+
+## Shared DM files
+
+Some DM files are vendored into the game checkout from this repository. They are
+generated, not copied by hand: `scripts/gen-dm-shared.ps1` writes the block between
+`// >>> NETDM_SHARED <name>` and `// <<< NETDM_SHARED <name>` in the game file from
+the canonical `netDM-core` source and verifies it with `-Check` (also in
+`check-all -Only host` and CI). Game-only integration code lives after the end
+marker and must not reference netDM-core internals in the other direction: the
+canonical source may only call the overridable hooks (`command_applied`,
+`observe_event`), never `SSnetdm_observe` or the service lane directly.
+
+`netdm_services.dm` is generated this way; the game instantiates
+`/datum/netdm_effect_dispatcher/game`, which overrides the hooks and keeps the
+weak endpoint registry. DM only accepts inherited-proc overrides when the child
+path omits `/proc/` (`/datum/parent/child/proc_name()`), which is why the hook
+declarations in the game tail look that way.
 ## Architecture
 
 ```text
@@ -30,6 +61,34 @@ not regular proc `call()`. Native exports use the classic string ABI
 with `__cdecl`; all arguments passed to DLL are strings. Consult
 BYOND's official `call_ext` documentation for DLL trust rules.
 
+## Queue byte budgets and telemetry
+
+Both native queues are bounded by frame count and by accumulated body bytes.
+The default budget is 8 MiB per direction (16 MiB of queued bodies in total).
+The range for `NETDM_QUEUE_BYTES` is 1 MiB + 1 through 64 MiB. Out-of-range
+values use the default. A maximum-sized frame fits in an empty queue.
+The answer buffer, in-flight frames and encoding/decoding allocations have
+their own memory costs. A stream of valid frames can fill the inbound queue.
+
+- `netdm_send` checks the prospective outbound size before enqueue and returns
+  `"0"` on refusal; space is released when the worker pops a frame, on
+  disconnect, reconnect and shutdown.
+- Inbound overflow keeps the framed mode policy: the frame is refused,
+  `lostResponses` is incremented and the shim disconnects/resynchronizes instead
+  of growing memory; legacy mode keeps dropping the oldest complete line.
+- `netdm_status` exposes `outboundBytes`, `inboundBytes`, `queueByteLimit`,
+  `peakOutboundBytes` and `peakInboundBytes` next to `outboundQueued`/
+  `inboundQueued` for measurement.
+- `netdm_queues_test.exe` (`native/byond/test_queues.cpp`) checks the single
+  maximum frame, an inbound flood refusal, outbound refusal/drain/recovery and
+  reports its own peak working set. The station measurement and stronger
+  recovery assertions are tracked in [NET-026](agent/tasks/NET-026.md).
+
+`netdm_limits_test.exe` requires zero additional handles after calls and after
+each init/shutdown cycle within a load. At unload the test compares against an
+idle load of the same DLL. The idle allowance is capped at two on static MinGW
+and zero on MSVC. The MinGW and DreamDaemon validation is recorded in
+[NET-021](agent/tasks/NET-021.md).
 ## Build
 
 The bridge crosses the BYOND process boundary as a **Win32 (x86) DLL**, even

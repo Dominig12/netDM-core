@@ -6,16 +6,32 @@ param(
     # Print the full operation sets instead of only the verdict.
     [switch] $Verbose
 )
-# Fails when contracts/ipc-1.1.json drifts from the Host it describes: a JSON dm2host operation with no
+# Fails when contracts/ipc-1.2.json drifts from the Host it describes: a JSON dm2host operation with no
 # Host handler, a Host control-plane module operation missing from the contract, a hand-written copy of a
 # generated bridge proc, or a stale generated file. This is the contract truth check the audits asked for:
 # the generated files and the contract are the only op/proc lists, and this script is what proves it.
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$contractPath = Join-Path $root 'contracts/ipc-1.1.json'
+$contractPath = Join-Path $root 'contracts/ipc-1.2.json'
 if (-not (Test-Path -LiteralPath $contractPath)) { throw "The IPC contract is missing: $contractPath" }
 $contract = Get-Content -LiteralPath $contractPath -Raw | ConvertFrom-Json
 $failures = [Collections.Generic.List[string]]::new()
+$expectedVersion = "$($contract.protocol.major).$($contract.protocol.minor)"
+if ($contract.version -ne $expectedVersion) {
+    $failures.Add("contract version '$($contract.version)' must equal protocol version '$expectedVersion'.")
+}
+$generatedCsharp = Get-Content -LiteralPath (Join-Path $root 'src/NetDM.Services/Contracts/IpcContract.g.cs') -Raw
+if ($generatedCsharp -notmatch "public const int ProtocolMajor = $($contract.protocol.major);") {
+    $failures.Add("IpcContract.g.cs ProtocolMajor does not match the contract.")
+}
+if ($generatedCsharp -notmatch "public const int ProtocolMinor = $($contract.protocol.minor);") {
+    $failures.Add("IpcContract.g.cs ProtocolMinor does not match the contract.")
+}
+$hostTransport = Get-Content -LiteralPath (Join-Path $root 'src/NetDM.Host/Transport/PipeHostedService.cs') -Raw
+if ($hostTransport -notmatch 'IpcContract\.ProtocolMajor' -or $hostTransport -notmatch 'IpcContract\.ProtocolMinor' -or
+    $hostTransport -notmatch 'AllowFramedLegacyProtocol') {
+    $failures.Add('PipeHostedService.cs must gate hello on the generated protocol constants and an explicit AllowFramedLegacyProtocol mode.')
+}
 
 function Read-Text([string] $Path) { Get-Content -LiteralPath $Path -Raw }
 
@@ -98,7 +114,7 @@ foreach ($op in $dm2host) {
 $moduleOps = @(Get-HostModuleOps $root)
 foreach ($entry in ($moduleOps | Sort-Object Operation -Unique)) {
     if (-not $contractNames.Contains($entry.Operation)) {
-        $failures.Add("$($entry.Module) advertises '$($entry.Operation)' but contracts/ipc-1.1.json does not list it.")
+        $failures.Add("$($entry.Module) advertises '$($entry.Operation)' but contracts/ipc-1.2.json does not list it.")
     }
 }
 foreach ($owner in $contract.moduleOwners.PSObject.Properties) {
@@ -133,6 +149,7 @@ $bridges = @([pscustomobject]@{
         Copy = 'core'
         Path = Join-Path $root 'dm/netdm_bridge.dm'
         Ops = Join-Path $root 'dm/netdm_bridge_ops.g.dm'
+        Version = Join-Path $root 'dm/netdm_ipc_version.g.dm'
     })
 if ($GameRepository) {
     $game = (Resolve-Path -LiteralPath $GameRepository).Path
@@ -140,6 +157,7 @@ if ($GameRepository) {
         Copy = 'molot'
         Path = Join-Path $game 'code/modules/netdm/netdm_bridge.dm'
         Ops = Join-Path $game 'code/modules/netdm/netdm_bridge_ops.g.dm'
+        Version = Join-Path $game 'code/modules/netdm/netdm_ipc_version.g.dm'
     }
 }
 foreach ($bridge in $bridges) {
@@ -152,11 +170,28 @@ foreach ($bridge in $bridges) {
     if (-not (Test-Path -LiteralPath $bridge.Ops)) {
         $failures.Add("generated operations file is missing: $($bridge.Ops)")
     }
+if (-not (Test-Path -LiteralPath $bridge.Version)) {
+        $failures.Add("generated protocol version file is missing: $($bridge.Version)")
+    }
+    else {
+        $versionText = Read-Text $bridge.Version
+        if ($versionText -notmatch "#define NETDM_IPC_PROTOCOL_MAJOR $($contract.protocol.major)") {
+            $failures.Add("$(Split-Path $bridge.Version -Leaf) major does not match the contract.")
+        }
+        if ($versionText -notmatch "#define NETDM_IPC_PROTOCOL_MINOR $($contract.protocol.minor)") {
+            $failures.Add("$(Split-Path $bridge.Version -Leaf) minor does not match the contract.")
+        }
+    }
+    $bridgeText = Read-Text $bridge.Path
+    if ($bridgeText -notmatch 'NETDM_IPC_PROTOCOL_MAJOR' -or $bridgeText -notmatch 'NETDM_IPC_PROTOCOL_MINOR' -or
+        $bridgeText -notmatch 'session\["protocolMinor"\]\s*==\s*handshake_minor') {
+        $failures.Add("$(Split-Path $bridge.Path -Leaf) must take both protocol fields from the generated header and confirm the reply before taking ownership.")
+    }
     # The few operations the hand-written core still frames itself (hello, packet_receipts) must be contract members.
     foreach ($m in [regex]::Matches((Read-Text $bridge.Path), '"op"\s*=\s*"([a-z][a-z0-9_]*)"')) {
         $literal = $m.Groups[1].Value
         if (-not @($dm2host | Where-Object { $_.name -eq $literal }).Count) {
-            $failures.Add("$(Split-Path $bridge.Path -Leaf) sends operation '$literal' that contracts/ipc-1.1.json does not list.")
+            $failures.Add("$(Split-Path $bridge.Path -Leaf) sends operation '$literal' that contracts/ipc-1.2.json does not list.")
         }
     }
 }

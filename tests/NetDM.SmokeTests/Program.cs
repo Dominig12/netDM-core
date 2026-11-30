@@ -78,6 +78,8 @@ Task.WaitAll(tasks);
 Check(errors.IsEmpty);
 
 await CheckSchedulerAsync();
+await CheckSchedulerBudgetWakeupAsync();
+await CheckSchedulerDeliveryWakeupAsync();
 CheckWorkBudgetWindow();
 CheckSharedMedium();
 CheckSharedMediumOracle();
@@ -296,6 +298,83 @@ static async Task CheckSchedulerAsync()
     Check(SpinWait.SpinUntil(() => scheduler.Capture().Failed == 1, 3000));
 }
 
+static async Task CheckSchedulerBudgetWakeupAsync()
+{
+    await using var scheduler = new PriorityWorkScheduler(new WorkSchedulerOptions(
+        Workers: 1, QueueCapacity: 2, BudgetMillisecondsPer100Ms: 1,
+        DeliveryBudgetMillisecondsPer100Ms: 0));
+    using var allowCompletion = new ManualResetEventSlim(false);
+    Check(scheduler.TrySchedule(token =>
+    {
+        allowCompletion.Wait(token);
+        // Finish after the admission window so the charge starts a spent window.
+        Thread.Sleep(125);
+        return 1;
+    }, WorkPriority.Interactive, CancellationToken.None, out Task<int>? first));
+    Check(scheduler.TrySchedule(_ => 2, WorkPriority.Interactive, CancellationToken.None, out Task<int>? second));
+    allowCompletion.Set();
+
+    var timeout = TimeSpan.FromSeconds(3);
+    Check(await first!.WaitAsync(timeout) == 1);
+    Check(await second!.WaitAsync(timeout) == 2);
+    Check(scheduler.Capture() is { Queued: 0, BudgetWaitsDelivery: > 0 });
+}
+
+// D-039: a delivery enqueue wakes a worker parked on the background share within the same window.
+static async Task CheckSchedulerDeliveryWakeupAsync()
+{
+    var window = TimeSpan.FromMilliseconds(WorkBudgetWindow.WindowMicroseconds / 1_000);
+    var latestOffer = window - TimeSpan.FromMilliseconds(25);
+    var deadline = window - TimeSpan.FromMilliseconds(5);
+    var timeout = TimeSpan.FromSeconds(3);
+    for (var attempt = 0; attempt < 4; attempt++)
+    {
+        await using var scheduler = new PriorityWorkScheduler(new WorkSchedulerOptions(
+            Workers: 1, QueueCapacity: 8, BudgetMillisecondsPer100Ms: 100,
+            DeliveryBudgetMillisecondsPer100Ms: 90));
+        var windowLowerBound = Stopwatch.GetTimestamp();
+        var seed = StartBackground(_ =>
+        {
+            Thread.Sleep(20);
+            return 0;
+        });
+        Check(await seed.WaitAsync(timeout) == 0);
+
+        var order = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var first = StartBackground(_ => { order.Enqueue("b1"); return 1; });
+        var second = StartBackground(_ => { order.Enqueue("b2"); return 2; });
+        var setupTime = latestOffer - Stopwatch.GetElapsedTime(windowLowerBound);
+        // Retry only its setup if the worker did not park early enough in the first window.
+        if (setupTime <= TimeSpan.Zero ||
+            !SpinWait.SpinUntil(() => scheduler.Capture() is
+                { Running: 0, BackgroundQueued: 2, BudgetWaitsBackground: > 0 }, setupTime) ||
+            Stopwatch.GetElapsedTime(windowLowerBound) >= latestOffer)
+            continue;
+
+        Check(scheduler.TrySchedule(_ => Stopwatch.GetTimestamp(), WorkPriority.Interactive,
+            CancellationToken.None, out Task<long>? interactive));
+        var started = await interactive!.WaitAsync(timeout);
+        var startTime = Stopwatch.GetElapsedTime(windowLowerBound, started);
+        if (startTime >= deadline)
+            throw new InvalidOperationException($"Delivery started {startTime.TotalMilliseconds:F1} ms after the window lower bound.");
+
+        Check(await Task.WhenAll(first, second).WaitAsync(timeout) is [1, 2]);
+        Check(order.SequenceEqual(["b1", "b2"]));
+        // Task completion can be observed before the worker publishes its final counters.
+        Check(SpinWait.SpinUntil(() => scheduler.Capture() is
+            { Queued: 0, Running: 0, Accepted: 4, Completed: 4, Cancelled: 0, Failed: 0 }, timeout));
+        return;
+
+        Task<int> StartBackground(Func<CancellationToken, int> work)
+        {
+            Check(scheduler.TrySchedule(work, WorkPriority.Background,
+                CancellationToken.None, out Task<int>? task));
+            return task!;
+        }
+    }
+    throw new InvalidOperationException("Could not park the worker with both background jobs before the delivery offer.");
+}
+
 // P8: the window budget keeps a share for delivery work. The rule is decided from the window state,
 // so it is checked without waiting for real windows or depending on thread timing.
 static void CheckWorkBudgetWindow()
@@ -319,6 +398,16 @@ static void CheckWorkBudgetWindow()
     try { _ = new WorkBudgetWindow(totalMillisecondsPerWindow: 20, deliveryMillisecondsPerWindow: 21); }
     catch (ArgumentOutOfRangeException) { rejected = true; }
     Check(rejected); // A share larger than the budget is refused.
+
+    rejected = false;
+    try { new WorkSchedulerOptions(BudgetMillisecondsPer100Ms: 25).Validate(); }
+    catch (ArgumentOutOfRangeException ex) when (ex.ParamName == nameof(WorkSchedulerOptions.DeliveryBudgetMillisecondsPer100Ms))
+    {
+        rejected = true;
+    }
+    Check(rejected); // The default delivery share would make background work inadmissible forever.
+    new WorkSchedulerOptions(BudgetMillisecondsPer100Ms: 25, DeliveryBudgetMillisecondsPer100Ms: 24).Validate();
+    new WorkSchedulerOptions(BudgetMillisecondsPer100Ms: 0).Validate();
 
     // The scheduler exposes the lane waits it actually performs.
     var counters = new PriorityWorkScheduler(new WorkSchedulerOptions(

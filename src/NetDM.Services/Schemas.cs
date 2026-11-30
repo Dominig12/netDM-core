@@ -56,7 +56,8 @@ public sealed class CanonicalPayload
 /// the request physically reaches the provider; DM never sees them.
 /// </summary>
 public sealed record CommandDefinition(string ServiceType, string Name, SchemaDefinition Arguments,
-    SchemaDefinition Result, bool HostHandled = false, bool Transient = false, bool ShellReadableResult = false);
+    SchemaDefinition Result, bool HostHandled = false, bool Transient = false, bool ShellReadableResult = false,
+    bool TrustedOnly = false);
 
 public sealed partial class SchemaRegistry
 {
@@ -98,7 +99,8 @@ public sealed partial class SchemaRegistry
     }
 
     public void RegisterCommand(string serviceType, string name, string argumentsSchema, int argumentsMajor,
-        string resultSchema, int resultMajor, bool hostHandled = false, bool transient = false, bool shellReadableResult = false)
+        string resultSchema, int resultMajor, bool hostHandled = false, bool transient = false, bool shellReadableResult = false,
+        bool trustedOnly = false)
     {
         var arguments = Find(argumentsSchema, argumentsMajor);
         var result = Find(resultSchema, resultMajor);
@@ -106,8 +108,11 @@ public sealed partial class SchemaRegistry
             arguments is null || result is null || !arguments.Projections.ContainsKey("full") ||
             !result.Projections.ContainsKey("full"))
             throw new ArgumentException("Invalid command definition.");
-        if (!_commands.TryAdd((serviceType, name), new CommandDefinition(serviceType, name, arguments, result, hostHandled, transient, shellReadableResult)))
+        if (!_commands.TryAdd((serviceType, name), new CommandDefinition(serviceType, name, arguments, result,
+                hostHandled, transient, shellReadableResult, trustedOnly)))
             throw new ArgumentException($"Command '{serviceType}/{name}' is already registered.");
+        if (trustedOnly)
+            return;
         if (!_commandNames.TryGetValue(serviceType, out var names))
             _commandNames[serviceType] = names = [];
         names.Add(name);

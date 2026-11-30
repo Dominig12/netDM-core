@@ -1,6 +1,6 @@
 # Целевая архитектура NETRUN поверх NETDM
 
-Документ фиксирует **принятую** архитектуру и отклонения от буквы §3 спецификации с обоснованием. Решения — [adr/](adr/), факты о текущем коде — [t0-audit.md](t0-audit.md), состояние — [status.md](status.md).
+Решения и статус реализации каждого среза ведутся отдельно. Актуальное состояние и пара checkout указаны в [CURRENT_STATE](../agent/CURRENT_STATE.md). Уточнения N3 и план миграции описаны в [ADR-0011](adr/0011-n3-contract-and-runtime-ownership.md).
 
 ## 1. Слои и направление зависимостей
 
@@ -9,19 +9,17 @@ BYOND / DM            физическое состояние, mind, игров�
 TGUI / PixiJS         отображение, ввод, локальная анимация
         ↕ bounded IPC (named pipe / UDS) + нативный shim
 NetDM.Host            единственный процесс = composition root (Program.cs)
-  ├─ NetRun.Content         игровые фронтенды: network.shell, программы оболочки,
-  │                         сетевое пространство, диагностика, запросы, боты
+  ├─ NetRun.Content         игровые фронтенды, предметные сервисы и их хранилища
   ├─ NetRun.Observability   проекции игроку (NetRunProjector, stateless) и StageTimer
-  ├─ NetRun.Runtime         IR/планировщик программ: ProgramScheduler, ProgramSource, пресеты
+  ├─ NetRun.Runtime         исполнение IR, фазы, бюджеты, ожидание и отмена
   ├─ NetRun.Core            хосты/сущности/ресурсы/права/действия/эффекты/мир (без VM)
   ├─ NetDM.Services         схемы, каталог, подписки, команды, доставки, контракты расширений
   └─ NetDM.Core             топология, маршрутизация, транспорт, политики
 ```
 
-Слои реализованы (этап 26.11.2026, ADR-0010), а не запланированы: `NetRun.Runtime`,
-`NetRun.Observability` и `NetRun.Content` — отдельные проекты, `NetDM.Host/Diagnostics` удалён.
-Статического изменяемого состояния в контенте нет: все сервисы — DI-singletons, переданные
-композиционным корнем.
+Проекты `NetRun.Runtime`, `NetRun.Observability` и `NetRun.Content` уже выделены по ADR-0010.
+Миграция предметной логики R&D и общего диспетчера остаётся в NET-008. Shell и `ProgramScheduler`
+пока имеют отдельные исполнительные циклы. Порядок перехода на одну модель задан в NET-010/023.
 
 Правила направления:
 
@@ -33,8 +31,9 @@ NetDM.Host            единственный процесс = composition root
 4. Только `NetDM.Host` (composition root) ссылается на все слои и собирает зависимости.
 5. Интеграционные адаптеры (DM ↔ Host) живут на границе: DM-адаптер в MOLOT, C#-адаптеры — в
    `NetDM.Host/Transport`.
-6. Контент не видит `NetDM.Host`: он получает узкие `IGameNetwork`/`IGameSession` из
-   `NetDM.Services/Contracts` и не может обойти `ServiceRuntime` или транспорт.
+6. Контент не зависит от `NetDM.Host`. Для новых эффектов используются сервисные порты.
+   Текущие интерфейсы `IGameNetwork`/`IGameSession` открывают конкретные `Medium`, `Packets` и
+   `Services`. NET-008 сужает зависимость при переносе реальных потребителей.
 
 ## 2. Владение состоянием
 
@@ -42,9 +41,9 @@ NetDM.Host            единственный процесс = composition root
 |---|---|---|
 | Физические объекты, питание, повреждения, персонаж/mind | DM | MOLOT |
 | Узлы, рёбра, маршруты, передача, ограничения транспорта | NETDM | `TopologyStore`, `SharedMediumNetwork`, `RadioPacketTransport` |
-| Схемы, каталог сервисов, подписки, доставки, application-ACK | NETDM | `ServiceRuntime` |
+| Каталог, валидация схем, доставка, application-ACK и сроки хранения квитанций | NETDM | `ServiceRuntime`; предметные схемы регистрируются модулями |
 | Цифровые хосты, компоненты, программы, сущности | NETRUN | `NetRun.Core` |
-| Права (capability grants), отзыв, fencing | NETRUN | `CapabilityAuthority` в `NetRun.Core` |
+| Цифровые права и поколения | NETRUN | `CapabilityAuthority` в `NetRun.Core`; DM повторно проверяет физические действия |
 | Виртуальные ресурсы (CU, RAM, Storage, Bandwidth) и leases | NETRUN | `ResourceLedger` в `NetRun.Core` |
 | Действия, эффекты, их стоимости и cooldown | NETRUN | `ActionRegistry`, `EffectRegistry` в `NetRun.Core` |
 | Предметная информация R&D/карго/медицины | Конкретный игровой сервис, один источник записи | Этап N3 |
@@ -83,7 +82,7 @@ NetDM.Host            единственный процесс = composition root
 6 Finalize      учёт затрат, освобождение резервов, событие, результат обратно
 ```
 
-Состояния операции: `Created → Preparing → InTransit → Executing → Committed | Completed`, до commit допустимы `Cancelled`/`Failed`, после commit отмена не откатывает эффект. Клиент может получить `UnknownOutcome` при потерянном ответе (SVC-002).
+Состояния операции: `Created → Preparing → InTransit → Executing → Committed | Completed`. Достоверная отмена до предъявления означает отсутствие эффекта. После предъявления транспорт ожидает исход авторитетного обработчика. При потерянном ответе клиент может получить `UnknownOutcome` (SVC-002). Связь между отменой и предъявлением задана в [ADR-0011](adr/0011-n3-contract-and-runtime-ownership.md).
 
 ## 5. Ресурсы
 
@@ -95,7 +94,9 @@ NetDM.Host            единственный процесс = composition root
 
 Разделены `Identity` (кто), `Presence` (где), `Principal/Actor/Process` (от чьего имени) и `Capability` (что разрешено). Права программы — пересечение выданного, действующего у делегирующего и политики цели. Категории `Discovery, Communication, Read, Control, Execution, Administration` не образуют лестницу.
 
-Каждый grant имеет версию (fencing). Проверка выполняется на границе commit; grant с версией ниже текущей для (субъект, цель, категория) не авторизует операцию. Отзыв, упорядоченный до commit, блокирует действие.
+Каждый grant имеет версию (fencing). Цифровой commit проверяет фактически использованные разрешения и поколения.
+Для эффекта DM транспорт упорядочивает отзыв с предъявлением. Конечный обработчик проверяет живой объект,
+сессию, поколение endpoint и право персонажа до изменения мира.
 
 ## 7. Проверочные каналы
 
@@ -105,4 +106,5 @@ NetDM.Host            единственный процесс = composition root
 | Транспорт и сервисный слой | `tests/NetDM.SmokeTests`, `tests/host-ipc.ps1` (живой Host) |
 | IPC и интеграция NETRUN в Host | расширение `tests/host-ipc.ps1` |
 | DM-сборка | `scripts/build-bluemoon-unit-dmb.ps1` (герметичный `.dme`) |
-| Живой мир DreamDaemon | **заблокировано**: нет нативного моста и C++ тулчейна, Docker не используется |
+| Живой мир DreamDaemon | `scripts/test-byond-world.ps1` для ABI и smoke, `scripts/test-bluemoon-unit.ps1` для сцены игры |
+| Допуск межрепозиторной пары | Точные SHA, проверка общей DM-копии и схем, несовместимая пара, негативные и живые сценарии по [ADR-0011](adr/0011-n3-contract-and-runtime-ownership.md) |

@@ -24,10 +24,13 @@ jobs:
       - name: IPC contract truth check
         shell: pwsh
         run: ./scripts/check-ipc-contract.ps1
+      - name: DM shared dispatcher has no game coupling
+        shell: pwsh
+        run: ./scripts/gen-dm-shared.ps1 -Check
       - name: Framed IPC and session isolation over Unix socket
         shell: pwsh
         run: ./tests/host-ipc.ps1
-      - name: HTTP host, benchmark and visualizer integration
+      - name: Game and benchmark HTTP integration
         run: bash tests/host-integration.sh
       - name: Profile script smoke test (Linux)
         run: pwsh -File scripts/run-profiles.ps1 -Sizes '160' -Seeds '7331' -Routes 20 -ViewportQueries 20 -MoveBatches 4 -LaunchHost
@@ -60,6 +63,9 @@ jobs:
       - name: IPC contract truth check
         shell: pwsh
         run: ./scripts/check-ipc-contract.ps1
+      - name: DM shared dispatcher has no game coupling
+        shell: pwsh
+        run: ./scripts/gen-dm-shared.ps1 -Check
       - name: Framed IPC and session isolation over named pipe
         shell: pwsh
         run: ./tests/host-ipc.ps1

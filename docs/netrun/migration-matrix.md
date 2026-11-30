@@ -20,7 +20,7 @@
 | T-10 | `NetShell` / `ShellPrograms` / `ProgramWatch` | **A** | Полезный прототип исполнения (правила `on`, `every`, `$state`, бюджеты), но это игровой слой в транспорте и без общего IR | N5: перенести в `NetRun.Runtime`, перевести на общий IR |
 | T-11 | `NetworkSpace` / `NetworkSpaceLife` / `NetworkSpaceIntrusion` | **A** | Реальная сетевая среда (знание, присутствие, маршрут, стаивание, каналы) — основа PLAY-001. Перенести в `NetRun.Core`/`NetRun.Observability` | N4 |
 | T-12 | `NetworkBotBehaviors` / `NetworkLifeRuntime` | **A** | Боты без общего реестра действий (PRIM-001); приватных админ-методов не обнаружено | N4/N6 |
-| T-13 | `Benchmarks/*` и HTTP-эндпойнты бенчмарков | **A** | Dev-инструмент в production-бинаре; гасится только при `NetDM:Deployment` | Спрятать за `NetDM:EnableBenchmarks=false` по умолчанию |
+| T-13 | `Benchmarks/*` и HTTP-эндпойнты бенчмарков | **A** | **Выполнено (ADR-0008/L-8, NET-005 A, NET-024):** бенчмарки и Observatory вынесены в `NetDM.BenchmarkHost` (5080); production-хост не содержит маршрутов/DI/ссылки на бенчмарки. Остаток — пара SHA и CI-прогон (NET-005 B) | — | низкий |
 | T-14 | `_airtime`, `_traffic`, `_endpointGenerations`, `_scans` (неограниченные) | **A** | ARCH-004: рост без границ. Механически чинится | N1: задачи учтены в status.md |
 
 ## 2. Игровой слой SS13 (MOLOT)

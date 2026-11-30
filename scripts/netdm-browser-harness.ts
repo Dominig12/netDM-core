@@ -21,6 +21,16 @@ createScene(host, {
       { node: '2', goal: 'sentinel', label: 'sentinel' },
       { node: '4', goal: 'intruder', label: 'rogue' },
     ]);
+    if (!scene.setNetrun) {
+      throw new Error('Renderer does not expose the NETRUN overlay');
+    }
+    scene.setNetrun({
+      hosts: [
+        { host: 2, node: '2', name: 'APC', hostClass: 'device', level: 'Z1', stale: true, available: false },
+        { host: 3, node: '3', name: 'Terminal', hostClass: 'device', level: 'Z1', stale: true, available: true, alert: 'lockdown' },
+      ],
+      selected: 3,
+    });
     scene.setSelection('2');
     scene.setPresence('1');
     scene.setRoute({ nodes: ['1', '2', '3'], radioLegs: [], moving: false });

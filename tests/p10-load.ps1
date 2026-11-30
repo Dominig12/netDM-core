@@ -92,7 +92,7 @@ function Receive-All {
 $hostProcess = [Diagnostics.Process]::Start($launch)
 $owner = $null
 try {
-    $hello = @{ id = 'hello'; op = 'hello'; protocolMajor = 1; protocolMinor = 1; serverId = 'p10-load'; roundEpoch = [guid]::NewGuid().ToString() }
+    $hello = @{ id = 'hello'; op = 'hello'; protocolMajor = 1; protocolMinor = 2; serverId = 'p10-load'; roundEpoch = [guid]::NewGuid().ToString() }
     for ($attempt = 0; $attempt -lt 200 -and $null -eq $owner; $attempt++) {
         try {
             $owner = Open-Stream

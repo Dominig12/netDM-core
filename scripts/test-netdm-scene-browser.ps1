@@ -13,17 +13,19 @@ $tgui = Join-Path $game 'tgui'
 $yarn = Get-ChildItem -LiteralPath (Join-Path $tgui '.yarn/releases') -Filter 'yarn-*.cjs' | Select-Object -First 1
 if (!$yarn) { throw 'The pinned Yarn release is missing.' }
 if (!(Test-Path -LiteralPath $ChromePath)) { throw "Chrome not found: $ChromePath" }
-$out = [IO.Path]::GetFullPath((Join-Path $root $Destination))
+$out = [IO.Path]::GetFullPath($Destination, $root)
 $null = [IO.Directory]::CreateDirectory($out)
-$harness = Join-Path $tgui '.netdm-harness'
+$harnessName = '.netdm-harness-' + [guid]::NewGuid().ToString('N')
+$harness = Join-Path $tgui $harnessName
+$entry = Join-Path $harness 'entry.ts'
+$bundle = Join-Path $out 'bundle.js'
 try {
     $null = [IO.Directory]::CreateDirectory($harness)
-    $entry = Join-Path $harness 'entry.ts'
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'netdm-browser-harness.ts') -Destination $entry -Force
     Push-Location $tgui
     try {
-        node $yarn.FullName esbuild '.netdm-harness/entry.ts' --bundle --format=iife --target=es2020 `
-            "--outfile=$(Join-Path $out 'bundle.js')" --log-level=warning
+        node $yarn.FullName esbuild "$harnessName/entry.ts" --bundle --format=iife --target=es2020 `
+            --log-level=warning > $bundle
         if ($LASTEXITCODE -ne 0) { throw 'esbuild failed for the scene harness.' }
     }
     finally { Pop-Location }
@@ -43,6 +45,7 @@ try {
     }
 }
 finally {
-    Remove-Item -LiteralPath $harness -Recurse -Force -ErrorAction SilentlyContinue
+    [IO.File]::Delete($entry)
+    if ([IO.Directory]::Exists($harness)) { [IO.Directory]::Delete($harness) }
 }
 Write-Host 'NETDM_SCENE_BROWSER_PASS'

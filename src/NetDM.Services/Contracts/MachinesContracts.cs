@@ -54,5 +54,16 @@ public sealed partial class SchemaRegistry
             new SchemaField("accepted", SchemaFieldType.Boolean, true)
         ], new Dictionary<string, IReadOnlyList<string>> { ["full"] = ["ticket", "accepted"] }, MaxPayloadBytes: 128));
         registry.RegisterCommand("machine.door", "control", "machine.door_control_request", 1, "machine.door_control_accepted", 1);
+
+        registry.Register(new SchemaDefinition("machine.door_motion", 1, 0,
+            [new SchemaField("state", SchemaFieldType.Enum, true, Values: ["open", "closed"])],
+            new Dictionary<string, IReadOnlyList<string>> { ["full"] = ["state"] }, MaxPayloadBytes: 64));
+        registry.Register(new SchemaDefinition("machine.door_motion_result", 1, 0,
+        [
+            new SchemaField("state", SchemaFieldType.Enum, true, Values: ["open", "closed"]),
+            new SchemaField("changed", SchemaFieldType.Boolean, true)
+        ], new Dictionary<string, IReadOnlyList<string>> { ["full"] = ["state", "changed"] }, MaxPayloadBytes: 128));
+        registry.RegisterCommand("machine.door", "netrun_control", "machine.door_motion", 1,
+            "machine.door_motion_result", 1, transient: true, trustedOnly: true);
     }
 }

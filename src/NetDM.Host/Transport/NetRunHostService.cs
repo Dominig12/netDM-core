@@ -1,6 +1,6 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
 using NetDM.Core;
 using NetDM.Services;
 using NetRun.Core;
@@ -15,44 +15,75 @@ namespace NetDM.Host.Transport;
 /// single logical writer is what keeps its composed invariants true. The gate is never held across an
 /// await or IPC I/O.
 /// </summary>
-internal sealed partial class NetRunHostService :  BackgroundService, INetRunTransport, IHopDistance, IRoutePlanner, IAgentNetwork
+internal sealed partial class NetRunHostService : BackgroundService, INetRunTransport, IHostNeighborhood, IRoutePlanner, IAgentNetwork
 {
-    private readonly NetRunRuntime _runtime;
-    private readonly ProgramScheduler _programs;
+    private NetRunRuntime _runtime;
+    private ProgramScheduler _programs;
+    private readonly ISimulationClock _clock;
+    private Guid _round;
     private readonly NetRunProjector _projector;
     private readonly GameNetworkService _game;
     private readonly ILogger<NetRunHostService> _log;
     private readonly Dictionary<string, PrincipalId> _principals = new(StringComparer.Ordinal);
-    private readonly Dictionary<ulong, EndpointKey> _endpoints = [];
     private readonly object _gate = new();
+    private readonly NetRunMetrics _metrics = new();
     private long _ticks;
     private long _faults;
 
     // Lock order: this gate, then the transport session gate, then the service runtime gate. Nothing in
     // the transport knows about NETRUN, so the order cannot be reversed.
-    public NetRunHostService(GameNetworkService game, ILogger<NetRunHostService> log, NetRunRuntime runtime,
-        ProgramScheduler programs, NetRunProjector projector)
+    public NetRunHostService(GameNetworkService game, ILogger<NetRunHostService> log, ISimulationClock clock,
+        NetRunProjector projector)
     {
         ArgumentNullException.ThrowIfNull(game);
         ArgumentNullException.ThrowIfNull(log);
-        ArgumentNullException.ThrowIfNull(runtime);
-        ArgumentNullException.ThrowIfNull(programs);
+        ArgumentNullException.ThrowIfNull(clock);
         ArgumentNullException.ThrowIfNull(projector);
         _game = game;
         _log = log;
-        _runtime = runtime;
-        _programs = programs;
+        _clock = clock;
         _projector = projector;
-        _runtime.Actions.AttachTransport(this);
-        _runtime.Actions.AttachRange(this);
-        _runtime.AttachRoutePlanner(this);
-        _runtime.Agents.AttachNetwork(this);
+        _runtime = CreateRuntime();
+        _programs = new ProgramScheduler(_clock, _runtime.Actions);
+    }
+
+    private NetRunRuntime CreateRuntime()
+    {
+        var runtime = new NetRunRuntime(_clock);
+        runtime.Actions.AttachTransport(this);
+        runtime.Actions.AttachRange(this);
+        runtime.AttachRoutePlanner(this);
+        runtime.Agents.AttachNetwork(this);
+        return runtime;
+    }
+
+    public void OpenRound(Guid round)
+    {
+        lock (_gate)
+        {
+            if (_round == round)
+                return;
+            foreach (var remote in _remoteCommands.Values)
+                AbandonRemoteCommand(remote);
+            _remoteCommands.Clear();
+            _operatorSessions.Clear();
+            _latestOperatorSessions.Clear();
+            _devices.Clear();
+            _principals.Clear();
+            _runtime = CreateRuntime();
+            _programs = new ProgramScheduler(_clock, _runtime.Actions);
+            _round = round;
+        }
     }
 
     public long TickCount => Volatile.Read(ref _ticks);
 
     /// <summary>Ticks that ended in a domain exception. Non-zero is a defect, never normal traffic.</summary>
     public long FaultCount => Volatile.Read(ref _faults);
+    /// <summary>The live latency windows for the tick, route search and NETRUN IPC calls.</summary>
+    public object Metrics() => _metrics.Snapshot();
+
+    internal void RecordIpc(bool ok, long micros) => _metrics.Ipc(ok, micros);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -61,17 +92,28 @@ internal sealed partial class NetRunHostService :  BackgroundService, INetRunTra
         {
             while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
             {
-                lock (_gate)
+                var waitStarted = Stopwatch.GetTimestamp();
+                Monitor.Enter(_gate);
+                var holdStarted = Stopwatch.GetTimestamp();
+                long domainMicros = 0, programMicros = 0;
+                try
                 {
                     try
                     {
                         // Domain first, then programs over the committed state. Reap before advance (the order the
                         // domain used to run them in): programs finished last quantum leave the table now, while
                         // what this advance completes or faults stays observable for one quantum.
+                        RefreshDeviceHosts();
+                        RefreshOperatorSessions();
+                        ObserveRemoteCommands();
+                        var domainStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                         _runtime.Tick();
+                        domainMicros = NetRunMetrics.ElapsedMicros(domainStarted);
+                        var programsStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                         var now = _runtime.NowMilliseconds;
                         _programs.Reap();
                         _programs.Advance(now);
+                        programMicros = NetRunMetrics.ElapsedMicros(programsStarted);
                         Interlocked.Increment(ref _ticks);
                     }
                     catch (Exception failure)
@@ -80,9 +122,17 @@ internal sealed partial class NetRunHostService :  BackgroundService, INetRunTra
                         // and the other subsystems keep running, and the fault is counted and logged so it
                         // is diagnosed instead of appearing as a dead server (§18.2, BRIDGE-001).
                         Interlocked.Increment(ref _faults);
+                        _metrics.Fault();
                         _log.LogError(failure, "NETRUN tick {Tick} failed; the domain continues with the next quantum.",
                             Volatile.Read(ref _ticks));
                     }
+                }
+                finally
+                {
+                    var holdEnded = Stopwatch.GetTimestamp();
+                    Monitor.Exit(_gate);
+                    _metrics.Tick(NetRunMetrics.ElapsedMicros(waitStarted, holdStarted),
+                        NetRunMetrics.ElapsedMicros(holdStarted, holdEnded), domainMicros, programMicros);
                 }
             }
         }
@@ -145,70 +195,17 @@ internal sealed partial class NetRunHostService :  BackgroundService, INetRunTra
     public AuthorizationStatus Revoke(GrantId grant)
     {
         lock (_gate)
-            return _runtime.Authority.Revoke(grant);
+        {
+            var status = _runtime.Authority.Revoke(grant);
+            ObserveRemoteCommands();
+            return status;
+        }
     }
 
     public ActionDescriptor[] Actions(int limit)
     {
         lock (_gate)
             return _runtime.Actions.Catalogue(limit);
-    }
-
-    /// <summary>
-    /// Binds a principal to the network endpoint that speaks for it. A remote action travels as that
-    /// endpoint, so the transport authorizes the same identity the domain authorized. The endpoint itself
-    /// is attached to a node by the world, not here.
-    /// </summary>
-    public ServiceStatus BindEndpoint(PrincipalId principal, EndpointKey endpoint)
-    {
-        if (principal.IsNone || string.IsNullOrEmpty(endpoint.Id))
-            return ServiceStatus.InvalidRequest;
-        lock (_gate)
-            _endpoints[principal.Value] = endpoint;
-        return ServiceStatus.Ok;
-    }
-
-    /// <summary>
-    /// Carries a remote action over NETDM. Admission here means the command was accepted by the service
-    /// runtime for physical delivery; it does not mean the door moved (G-001, SVC-002).
-    /// </summary>
-    public RemoteDispatch Send(in ActionContext context, string serviceType, string instance, string command,
-        string idempotencyKey, string argumentsJson)
-    {
-        EndpointKey initiator;
-        lock (_gate)
-        {
-            if (!_endpoints.TryGetValue(context.Principal.Value, out initiator))
-                return new RemoteDispatch(ActionStatus.Forbidden, "no_endpoint");
-        }
-        JsonDocument document;
-        try
-        {
-            document = JsonDocument.Parse(argumentsJson);
-        }
-        catch (JsonException)
-        {
-            return new RemoteDispatch(ActionStatus.InvalidRequest, "arguments");
-        }
-        using (document)
-        {
-            var result = _game.Invoke(initiator, instance, command, idempotencyKey, document.RootElement,
-                null, PacketTrafficClass.Interactive);
-            return result.Status switch
-            {
-                ServiceStatus.Ok => new RemoteDispatch(ActionStatus.Accepted),
-                ServiceStatus.Duplicate => new RemoteDispatch(ActionStatus.Accepted, "duplicate"),
-                ServiceStatus.Forbidden => new RemoteDispatch(ActionStatus.Forbidden, "forbidden"),
-                ServiceStatus.UnknownEndpoint => new RemoteDispatch(ActionStatus.Forbidden, "unknown_endpoint"),
-                ServiceStatus.UnknownNode => new RemoteDispatch(ActionStatus.TargetDestroyed, "no_route"),
-                ServiceStatus.UnknownService => new RemoteDispatch(ActionStatus.TargetDestroyed, "unknown_service"),
-                ServiceStatus.UnknownCommand => new RemoteDispatch(ActionStatus.InvalidState, "unknown_command"),
-                ServiceStatus.IdempotencyConflict => new RemoteDispatch(ActionStatus.IdempotencyConflict, "idempotency"),
-                ServiceStatus.Busy => new RemoteDispatch(ActionStatus.Rejected, "busy"),
-                ServiceStatus.LimitExceeded => new RemoteDispatch(ActionStatus.LimitExceeded, "limit"),
-                _ => new RemoteDispatch(ActionStatus.Rejected, result.Status.ToString())
-            };
-        }
     }
 
     /// <summary>
@@ -267,9 +264,7 @@ internal sealed partial class NetRunHostService :  BackgroundService, INetRunTra
     }
 
     /// <summary>
-    /// Distance in hops as the transport sees it. A host that declares no network position cannot be placed,
-    /// so its distance is unknown and the pipeline allows the action for the host it is launched from; two
-    /// placed hosts are measured on the published graph, and an unreachable pair is refused.
+    /// Distance in hops on the same shared medium used for real transport.
     /// </summary>
     public int Distance(HostId from, HostId to)
     {
@@ -278,7 +273,7 @@ internal sealed partial class NetRunHostService :  BackgroundService, INetRunTra
         var fromNode = _runtime.Hosts.Get(from)?.Network?.Node;
         var toNode = _runtime.Hosts.Get(to)?.Network?.Node;
         if (fromNode is null || toNode is null)
-            return 0;
+            return -1;
         var route = FindRoute(fromNode.Value, toNode.Value);
         return route is { } found ? found : -1;
     }
@@ -300,17 +295,22 @@ internal sealed partial class NetRunHostService :  BackgroundService, INetRunTra
         return new RoutePlan(hops, (long)hops * 1_000);
     }
 
-    /// <summary>
-    /// Hops between two placed nodes, or null when no route exists. A cable link carries traffic both ways, so a
-    /// route published in one direction still connects the pair.
-    /// </summary>
     private int? FindRoute(NetDM.Core.NodeId from, NetDM.Core.NodeId to)
     {
-        var physical = _game.Snapshot.Physical;
-        var route = Router.Find(physical, from, to);
-        if (!route.Found || route.Path.Count < 2)
-            route = Router.Find(physical, to, from);
-        return route.Found && route.Path.Count >= 2 ? route.Path.Count - 1 : null;
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var route = SharedMediumNetwork.Route(_game.Snapshot, from, to, 4_096, out _);
+        _metrics.Route(NetRunMetrics.ElapsedMicros(started));
+        return route is { Count: > 0 } ? route.Count - 1 : null;
+    }
+
+    public IReadOnlyDictionary<NodeId, int> ReachableNodes(HostId origin, int radius)
+    {
+        if (_runtime.Hosts.Get(origin)?.Network?.Node is not { } node)
+            return new Dictionary<NodeId, int>();
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var reachable = SharedMediumNetwork.Neighborhood(_game.Snapshot, node, radius, 4_096, out _);
+        _metrics.Route(NetRunMetrics.ElapsedMicros(started));
+        return reachable;
     }
 
     /// <summary>
@@ -331,13 +331,6 @@ internal sealed partial class NetRunHostService :  BackgroundService, INetRunTra
                 if (candidate.Network?.Node == neighbour)
                     result.Add(candidate.Id);
         return [.. result.Distinct()];
-    }
-
-    /// <summary>Finalizes an accepted remote operation with what the world reported.</summary>
-    public ActionOutcome Complete(OperationId operation, ActionStatus status, string? reason, string? result)
-    {
-        lock (_gate)
-            return _runtime.Actions.Complete(operation, status, reason, result);
     }
 
     /// <summary>Runs one registered action through the pipeline for a named principal.</summary>

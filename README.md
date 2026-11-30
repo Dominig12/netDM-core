@@ -16,7 +16,9 @@ dotnet run --project tests/NetDM.SmokeTests -c Release
 dotnet run --project src/NetDM.Host -c Release
 ```
 
-Open **http://127.0.0.1:5087/** to use **Network Observatory**.
+Open **http://127.0.0.1:5080/** to use **Network Observatory** (benchmark developer host, ADR-0008/D-017).
+The game host on **http://127.0.0.1:5087/** keeps read-only diagnostic APIs (`/api/health`,
+`/api/game/*`, `/api/scheduler`) and no Observatory UI.
 
 Testing catalogue (automated checks, the BlueMoon stand, in-game scenarios): [docs/testing-guide.ru.md](docs/testing-guide.ru.md). All automated checks: `pwsh -File scripts/check-all.ps1 -Only all`.
 
@@ -61,14 +63,14 @@ attenuation, real map wiring, network security, or packet-level traffic.
 ```bash
 curl http://127.0.0.1:5087/api/health
 curl http://127.0.0.1:5087/api/metrics
-curl 'http://127.0.0.1:5087/api/map?minX=0&minY=0&maxX=300&maxY=300'
-curl http://127.0.0.1:5087/api/history
+curl 'http://127.0.0.1:5080/api/map?minX=0&minY=0&maxX=300&maxY=300'
+curl http://127.0.0.1:5080/api/history
 
-curl -X POST http://127.0.0.1:5087/api/benchmark/start \
+curl -X POST http://127.0.0.1:5080/api/benchmark/start \
   -H 'Content-Type: application/json' \
   -d '{"nodes":2500,"routesPerSecond":300,"movesPerSecond":120,"linkChangesPerSecond":4,"durationSeconds":60,"seed":1337}'
 
-curl -X POST http://127.0.0.1:5087/api/benchmark/stop
+curl -X POST http://127.0.0.1:5080/api/benchmark/stop
 ```
 
 ### Named pipe (bridge prototype)
@@ -150,12 +152,12 @@ decided only after profiling realistic dynamic workloads.
 ### Comparison API
 
 ```bash
-curl -X POST http://127.0.0.1:5087/api/comparison/start \
+curl -X POST http://127.0.0.1:5080/api/comparison/start \
   -H 'Content-Type: application/json' \
   -d '{"nodes":10000,"routes":160,"viewportQueries":120,"moveBatches":32,"seed":1337}'
 
-curl http://127.0.0.1:5087/api/comparison
-curl -X POST http://127.0.0.1:5087/api/comparison/stop
+curl http://127.0.0.1:5080/api/comparison
+curl -X POST http://127.0.0.1:5080/api/comparison/stop
 ```
 
 The comparison builds **its own isolated synthetic graph** so the live network
@@ -607,7 +609,7 @@ per-command profiling of DreamDaemon or x86 bridge overhead.
 ### Example
 
 ```bash
-curl -X POST http://127.0.0.1:5087/api/benchmark/start \
+curl -X POST http://127.0.0.1:5080/api/benchmark/start \
   -H 'Content-Type: application/json' \
   -d '{"nodes":10000,"routesPerSecond":1000,"movesPerSecond":0,"linkChangesPerSecond":0,"durationSeconds":60,"seed":1337,"wirelessEnabled":true,"radioModel":"shared","radioRange":14,"mediumBytesPerTick":8192,"sharedSearch":"astar","packetTransportEnabled":true}'
 curl http://127.0.0.1:5087/api/packets

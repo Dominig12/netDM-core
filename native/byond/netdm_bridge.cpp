@@ -17,13 +17,29 @@ constexpr size_t kMaxLegacyBody = 60 * 1024;
 constexpr size_t kMaxFrameBody = 1024 * 1024;
 constexpr size_t kOutbound = 256;
 constexpr size_t kInbound = 1024;
+// Byte budgets on top of the frame-count bounds: one legal frame is 1 MiB, so the
+// floor is above one maximum frame and a single large frame always passes. The
+// default bounds total ~16 MiB. NETDM_QUEUE_BYTES overrides both directions for
+// measurement and tests (clamped to [kMinQueueBytes, kMaxQueueBytes]).
+constexpr size_t kDefaultQueueBytes = 8 * 1024 * 1024;
+constexpr size_t kMinQueueBytes = kMaxFrameBody + 1;
+constexpr size_t kMaxQueueBytes = 64 * 1024 * 1024;
 // Bounded work per worker iteration, so one direction cannot starve the other.
 constexpr int kWritesPerIteration = 32;
 constexpr int kReadsPerIteration = 64;
 
+// Serialize start and shutdown across the worker join, without holding the queue lock during it.
+std::mutex g_lifecycleMutex;
 std::mutex g_mutex;
 std::deque<std::string> g_outbound;
 std::deque<std::string> g_inbound;
+// Queue byte accounting and high-watermarks, all guarded by g_mutex.
+size_t g_outboundBytes = 0;
+size_t g_inboundBytes = 0;
+size_t g_outboundByteLimit = kDefaultQueueBytes;
+size_t g_inboundByteLimit = kDefaultQueueBytes;
+uint64_t g_peakOutboundBytes = 0;
+uint64_t g_peakInboundBytes = 0;
 std::thread g_worker;
 std::atomic<bool> g_stop{false};
 std::atomic<bool> g_online{false};
@@ -42,6 +58,22 @@ std::atomic<int64_t> g_max_gap_ms{0};
 // netdm_send signals it, so a queued frame never waits for the idle timeout.
 HANDLE g_wake = nullptr;
 bool g_std_sleep = false; // NETDM_BRIDGE_WAIT=std keeps std::this_thread::sleep_for for comparison.
+DWORD g_answerSlot = FLS_OUT_OF_INDEXES;
+
+void NTAPI releaseAnswer(void* buffer) {
+    HeapFree(GetProcessHeap(), 0, buffer);
+}
+
+char* answerBuffer() {
+    auto* buffer = static_cast<char*>(FlsGetValue(g_answerSlot));
+    if (buffer) return buffer;
+    buffer = static_cast<char*>(HeapAlloc(GetProcessHeap(), 0, kMaxFrameBody + 1));
+    if (buffer && !FlsSetValue(g_answerSlot, buffer)) {
+        releaseAnswer(buffer);
+        return nullptr;
+    }
+    return buffer;
+}
 #endif
 
 int64_t nowMs() {
@@ -64,8 +96,22 @@ bool g_framed = false; // Set under g_mutex before starting the worker.
 
 char* answer(std::string_view value) {
     // BYOND copies the returned char* before leaving call_ext.
-    // A trivial buffer avoids a TLS destructor in an unloadable library.
-    thread_local char buffer[kMaxLegacyBody + 1];
+#ifdef _WIN32
+    // FLS allocates storage on first use and releases it on caller exit or DLL unload.
+    char* buffer = answerBuffer();
+    if (!buffer) {
+        g_lost.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+#else
+    thread_local char buffer[kMaxFrameBody + 1];
+#endif
+    if (value.size() > kMaxFrameBody) {
+        // DM observes lostResponses and fences the session before accepting more replies.
+        g_lost.fetch_add(1, std::memory_order_relaxed);
+        buffer[0] = '\0';
+        return buffer;
+    }
     std::memcpy(buffer, value.data(), value.size());
     buffer[value.size()] = '\0';
     return buffer;
@@ -74,12 +120,25 @@ char* answer(std::string_view value) {
 bool pushEvent(std::string event) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_reconnect.load()) return false;
-    if (g_inbound.size() == kInbound) {
+    const size_t size = event.size();
+    const bool overFrames = g_inbound.size() >= kInbound;
+    const bool overBytes = size > g_inboundByteLimit ||
+        g_inboundBytes + size > g_inboundByteLimit;
+    if (overFrames || overBytes) {
         g_lost.fetch_add(1, std::memory_order_relaxed);
+        // Framed mode treats a bounded overflow as an observable gap; the caller
+        // disconnects and resynchronizes instead of growing the queue.
         if (g_framed) return false;
-        g_inbound.pop_front();
+        while (!g_inbound.empty() &&
+               (g_inbound.size() >= kInbound || g_inboundBytes + size > g_inboundByteLimit)) {
+            g_inboundBytes -= g_inbound.front().size();
+            g_inbound.pop_front();
+        }
+        if (size > g_inboundByteLimit) return false;
     }
     g_inbound.push_back(std::move(event));
+    g_inboundBytes += size;
+    if (g_inboundBytes > g_peakInboundBytes) g_peakInboundBytes = g_inboundBytes;
     return true;
 }
 
@@ -91,7 +150,11 @@ void disconnected() {
         // Nothing is resent automatically: the server could have executed
         // the command before disconnecting. Let DM resync, never duplicate.
         g_outbound.clear();
-        if (g_framed) g_inbound.clear();
+        g_outboundBytes = 0;
+        if (g_framed) {
+            g_inbound.clear();
+            g_inboundBytes = 0;
+        }
     }
     pushEvent(R"({"bridge":"disconnected","ok":false,"error":"connection_lost_resynchronize"})");
 }
@@ -102,7 +165,10 @@ std::string encode(std::string body) {
         return body;
     }
     const auto length = body.size();
-    const char header[] = {0, 0, static_cast<char>(length >> 8), static_cast<char>(length)};
+    const char header[] = {
+        static_cast<char>(length >> 24), static_cast<char>(length >> 16),
+        static_cast<char>(length >> 8), static_cast<char>(length)
+    };
     body.insert(0, header, sizeof(header));
     return body;
 }
@@ -164,8 +230,10 @@ void worker() {
                 {
                     std::lock_guard<std::mutex> lock(g_mutex);
                     if (g_outbound.empty()) break;
+                    const auto size = g_outbound.front().size();
                     outgoing = std::move(g_outbound.front());
                     g_outbound.pop_front();
+                    g_outboundBytes = g_outboundBytes >= size ? g_outboundBytes - size : 0;
                 }
                 healthy = stream.write(encode(std::move(outgoing)), g_stop);
                 if (healthy) g_frames_out.fetch_add(1, std::memory_order_relaxed);
@@ -194,13 +262,12 @@ void worker() {
             disconnected();
         else g_online.store(false, std::memory_order_release);
     }
-    g_started.store(false, std::memory_order_release);
 }
 
 bool start() {
+    std::lock_guard<std::mutex> lifecycle(g_lifecycleMutex);
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_started.load(std::memory_order_acquire)) return true;
-    if (g_worker.joinable()) return false;
     const char* configured = std::getenv("NETDM_IPC_MODE");
     const std::string_view mode = configured ? configured : "legacy";
     if (mode != "v1" && mode != "legacy") return false;
@@ -208,25 +275,56 @@ bool start() {
 #ifndef _WIN32
     if (!g_framed) return false;
 #endif
-    g_stop.store(false, std::memory_order_release);
     g_reconnect.store(false);
+    // A fresh start begins with empty queues. NETDM_QUEUE_BYTES is a measurement
+    // and test override; out-of-range values keep the compiled default.
+    size_t byteLimit = kDefaultQueueBytes;
+    if (const char* configuredBytes = std::getenv("NETDM_QUEUE_BYTES")) {
+        char* end = nullptr;
+        const unsigned long long parsed = std::strtoull(configuredBytes, &end, 10);
+        if (end && *end == '\0' && parsed >= kMinQueueBytes && parsed <= kMaxQueueBytes)
+            byteLimit = static_cast<size_t>(parsed);
+    }
+    g_outboundByteLimit = byteLimit;
+    g_inboundByteLimit = byteLimit;
+    g_outboundBytes = 0;
+    g_inboundBytes = 0;
+    g_peakOutboundBytes = 0;
+    g_peakInboundBytes = 0;
 #ifdef _WIN32
     const char* wait = std::getenv("NETDM_BRIDGE_WAIT");
     g_std_sleep = wait && std::string_view(wait) == "std";
-    if (!g_wake) g_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g_wake) return false;
 #endif
+    g_stop.store(false, std::memory_order_release);
     try {
-        g_started.store(true, std::memory_order_release);
         g_worker = std::thread(worker);
+        g_started.store(true, std::memory_order_release);
         return true;
     } catch (...) {
-        g_started.store(false, std::memory_order_release);
+        g_stop.store(true, std::memory_order_release);
+#ifdef _WIN32
+        CloseHandle(g_wake);
+        g_wake = nullptr;
+#endif
         return false;
     }
 }
 } // namespace
 
 #ifdef _WIN32
+BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID reserved) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_answerSlot = FlsAlloc(releaseAnswer);
+        return g_answerSlot != FLS_OUT_OF_INDEXES;
+    }
+    // The caller runs netdm_shutdown before unloading the DLL.
+    if (reason == DLL_PROCESS_DETACH && !reserved && g_answerSlot != FLS_OUT_OF_INDEXES)
+        FlsFree(g_answerSlot);
+    return TRUE;
+}
+
 #define NETDM_EXPORT extern "C" __declspec(dllexport) char* __cdecl
 #else
 #define NETDM_EXPORT extern "C" __attribute__((visibility("default"))) char*
@@ -242,14 +340,19 @@ NETDM_EXPORT netdm_send(
     if (count != 1 || !args || !args[0]) return answer("0");
     if (!g_started.load(std::memory_order_acquire) && !start()) return answer("0");
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_outbound.size() >= kOutbound || (g_framed && !g_online.load())) return answer("0");
+    if (g_stop.load() || g_outbound.size() >= kOutbound || (g_framed && !g_online.load())) return answer("0");
     const size_t max = g_framed ? kMaxFrameBody : kMaxLegacyBody;
     size_t length = 0;
     while (length <= max && args[0][length]) ++length;
     if (length == 0 || length > max) return answer("0");
+    // Prospective size is checked before the frame enters the queue; space is
+    // released when the worker pops the frame.
+    if (g_outboundBytes + length > g_outboundByteLimit) return answer("0");
     const std::string_view value(args[0], length);
     if (!g_framed && value.find_first_of("\r\n") != std::string_view::npos) return answer("0");
     g_outbound.emplace_back(value);
+    g_outboundBytes += length;
+    if (g_outboundBytes > g_peakOutboundBytes) g_peakOutboundBytes = g_outboundBytes;
 #ifdef _WIN32
     if (g_wake) SetEvent(g_wake);
 #endif
@@ -262,8 +365,10 @@ NETDM_EXPORT netdm_poll(
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (g_inbound.empty()) return answer("");
+        const auto size = g_inbound.front().size();
         result = std::move(g_inbound.front());
         g_inbound.pop_front();
+        g_inboundBytes = g_inboundBytes >= size ? g_inboundBytes - size : 0;
     }
     return answer(std::move(result));
 }
@@ -272,17 +377,28 @@ NETDM_EXPORT netdm_status(
     unsigned int, char*[]) {
     const bool online = g_online.load(std::memory_order_acquire);
     const uint64_t lost = g_lost.load(std::memory_order_relaxed);
-    size_t outgoing, incoming;
+    size_t outgoing, incoming, outboundBytes, inboundBytes, byteLimit;
+    uint64_t peakOutbound, peakInbound;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         outgoing = g_outbound.size();
         incoming = g_inbound.size();
+        outboundBytes = g_outboundBytes;
+        inboundBytes = g_inboundBytes;
+        byteLimit = g_outboundByteLimit;
+        peakOutbound = g_peakOutboundBytes;
+        peakInbound = g_peakInboundBytes;
     }
     return answer(std::string(R"({"started":)") +
         (g_started.load(std::memory_order_acquire) ? "true" : "false") +
         R"(,"connected":)" + (online ? "true" : "false") +
         R"(,"outboundQueued":)" + std::to_string(outgoing) +
         R"(,"inboundQueued":)" + std::to_string(incoming) +
+        R"(,"outboundBytes":)" + std::to_string(outboundBytes) +
+        R"(,"inboundBytes":)" + std::to_string(inboundBytes) +
+        R"(,"queueByteLimit":)" + std::to_string(byteLimit) +
+        R"(,"peakOutboundBytes":)" + std::to_string(peakOutbound) +
+        R"(,"peakInboundBytes":)" + std::to_string(peakInbound) +
         R"(,"lostResponses":)" + std::to_string(lost) +
         R"(,"iterations":)" + std::to_string(g_iterations.load(std::memory_order_relaxed)) +
         R"(,"framesOut":)" + std::to_string(g_frames_out.load(std::memory_order_relaxed)) +
@@ -299,18 +415,33 @@ NETDM_EXPORT netdm_reconnect(unsigned int, char*[]) {
     g_online.store(false, std::memory_order_release);
     g_reconnect.store(true);
     g_inbound.clear();
+    g_inboundBytes = 0;
     return answer("1");
 }
 
 NETDM_EXPORT netdm_shutdown(
     unsigned int, char*[]) {
+    std::lock_guard<std::mutex> lifecycle(g_lifecycleMutex);
     g_stop.store(true, std::memory_order_release);
+#ifdef _WIN32
+    if (g_wake) SetEvent(g_wake);
+#endif
     if (g_worker.joinable()) g_worker.join();
     g_online.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_outbound.clear();
         g_inbound.clear();
+        g_outboundBytes = 0;
+        g_inboundBytes = 0;
+#ifdef _WIN32
+        // The worker is joined, so it no longer waits on this handle.
+        if (g_wake) {
+            CloseHandle(g_wake);
+            g_wake = nullptr;
+        }
+#endif
+        g_started.store(false, std::memory_order_release);
     }
     return answer("1");
 }

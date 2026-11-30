@@ -1,3 +1,5 @@
+/proc/stack_trace(message)
+	world.log << "netDM smoke stack trace: [message]"
 /world
     fps = 20
 
@@ -614,4 +616,46 @@
     problem = services_resume("overflow")
     if(problem)
         return problem
-    return apc_topology()
+    problem = apc_topology()
+    if(problem)
+        return problem
+    return large_topology()
+
+/// Exercise framed request and map response sizes through DreamDaemon's string ABI.
+/datum/netdm_world_smoke/proc/large_topology()
+    var/snapshot_id = "large-map"
+    var/sequence = "100"
+    var/chunks = 24
+    var/nodes_per_chunk = 128
+    var/node_total = chunks * nodes_per_chunk
+    if(!ok(bridge.snapshot_begin(snapshot_id, chunks, node_total, sequence)))
+        return "large map begin"
+    var/list/digests = list()
+    var/node_index = 0
+    for(var/chunk in 1 to chunks)
+        var/list/facts = list()
+        for(var/i in 1 to nodes_per_chunk)
+            node_index++
+            facts += list(list("op" = "add_node", "a" = "900719925474[1000 + node_index]", "x" = i, "y" = chunk, "z" = 1))
+        var/data = json_encode(facts)
+        if(chunk == 1)
+            // Valid JSON whitespace lets a single snapshot chunk cross the 16-bit frame length boundary.
+            var/padding = " "
+            for(var/i in 1 to 17)
+                padding += padding
+            data += padding
+        var/digest = uppertext(md5(data))
+        digests += digest
+        if(!ok(bridge.snapshot_chunk(snapshot_id, chunk - 1, data, digest)))
+            return "large map chunk [chunk]"
+    if(!ok(bridge.snapshot_commit(snapshot_id, md5(jointext(digests, "")))))
+        return "large map commit"
+    if(!ok(bridge.snapshot_ready(snapshot_id, sequence)))
+        return "large map ready"
+    var/list/reply = response(bridge.topology_view(1, max_nodes = node_total))
+    var/list/view = reply?["result"]
+    var/list/nodes = view?["nodes"]
+    if(!reply?["ok"] || view?["truncated"] || length(nodes) != node_total || length(json_encode(reply)) <= 60 * 1024)
+        return "large map response must contain all [node_total] nodes"
+    world.log << "NETDM_WORLD_LARGE_TOPOLOGY_PASS nodes=[node_total]"
+    return null

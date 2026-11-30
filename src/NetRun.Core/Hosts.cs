@@ -160,7 +160,8 @@ public sealed class HostRegistry(ISimulationClock clock, HostRegistryOptions? op
     private readonly ISimulationClock _clock = clock ?? throw new ArgumentNullException(nameof(clock));
     private readonly Dictionary<ulong, Record> _byId = [];
     private readonly Dictionary<string, ulong> _byName = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _retiredNames = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, LinkedListNode<string>> _retiredNames = new(StringComparer.Ordinal);
+    private readonly LinkedList<string> _retiredOrder = new();
     private ulong _nextId;
 
     public int Count => _byId.Count;
@@ -187,7 +188,8 @@ public sealed class HostRegistry(ISimulationClock clock, HostRegistryOptions? op
         var record = new Record(id, new HostGeneration(1), definition, _clock.NowMilliseconds);
         _byId[id.Value] = record;
         _byName[definition.Name] = id.Value;
-        _retiredNames.Remove(definition.Name);
+        if (_retiredNames.Remove(definition.Name, out var retired))
+            _retiredOrder.Remove(retired);
         return new HostResult(HostStatus.Ok, record.Snapshot());
     }
 
@@ -221,7 +223,12 @@ public sealed class HostRegistry(ISimulationClock clock, HostRegistryOptions? op
             return new HostResult(HostStatus.StaleGeneration, record.Snapshot());
         _byId.Remove(id.Value);
         _byName.Remove(record.Definition.Name);
-        _retiredNames.Add(record.Definition.Name);
+        if (_retiredNames.Count >= _options.MaxHosts)
+        {
+            _retiredNames.Remove(_retiredOrder.First!.Value);
+            _retiredOrder.RemoveFirst();
+        }
+        _retiredNames[record.Definition.Name] = _retiredOrder.AddLast(record.Definition.Name);
         return new HostResult(HostStatus.Ok, record.Snapshot());
     }
 
@@ -239,10 +246,36 @@ public sealed class HostRegistry(ISimulationClock clock, HostRegistryOptions? op
 
     public HostSnapshot? Get(HostId id) => _byId.TryGetValue(id.Value, out var record) ? record.Snapshot() : null;
 
+    public HostResult MergeServices(HostId id, HostGeneration generation, ServicesComponent services)
+    {
+        if (!_byId.TryGetValue(id.Value, out var record))
+            return new HostResult(HostStatus.UnknownHost, null);
+        if (record.Generation != generation)
+            return new HostResult(HostStatus.StaleGeneration, record.Snapshot());
+        var old = record.Definition.Services?.Instances;
+        if (old is not null && services.Instances.All(pair =>
+            old.TryGetValue(pair.Key, out var instance) && instance == pair.Value))
+            return new HostResult(HostStatus.Duplicate, record.Snapshot());
+        var merged = old is null ? new Dictionary<string, string>(StringComparer.Ordinal)
+            : new Dictionary<string, string>(old, StringComparer.Ordinal);
+        foreach (var pair in services.Instances)
+            merged[pair.Key] = pair.Value;
+        record.Definition = record.Definition with { Services = new ServicesComponent(merged) };
+        return new HostResult(HostStatus.Ok, record.Snapshot());
+    }
+
     public HostSnapshot? Get(string name) =>
         _byName.TryGetValue(name, out var id) && _byId.TryGetValue(id, out var record) ? record.Snapshot() : null;
 
-    public bool IsRetired(string name) => _retiredNames.Contains(name);
+    public bool IsRetired(string name) => _retiredNames.ContainsKey(name);
+
+    internal IEnumerable<HostSnapshot> InNeighborhood(IReadOnlyDictionary<NodeId, int> neighborhood)
+    {
+        return _byId.Values
+            .Where(record => record.Definition.Network?.Node is { } node && neighborhood.ContainsKey(node))
+            .OrderBy(record => neighborhood[record.Definition.Network!.Node!.Value])
+            .Select(record => record.Snapshot());
+    }
 
     /// <summary>Bounded, ordered read model for projections.</summary>
     public HostSnapshot[] All(int limit)

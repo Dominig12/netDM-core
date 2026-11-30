@@ -23,21 +23,27 @@ $launch.Environment['NetDM__ProgramStateBytes'] = '1200'
 $launch.Environment['NetDM__NetLife'] = '1'
 # The test checks the refusal a silent world earns, so it keeps a short window (product default is 30 s).
 $launch.Environment['NetDM__HeartbeatFreshnessSeconds'] = '5'
+# The first phase exercises the explicit framed 1.0 development mode; the default-mode matrix below
+# launches its own Host without this flag.
+$launch.Environment['NetDM__AllowFramedLegacyProtocol'] = '1'
 
 function Open-Stream {
+    return Open-NamedStream $pipe $socketPath
+}
+
+function Open-NamedStream([string] $PipeName, [string] $SocketPath) {
     if ($IsWindows) {
-        $pipeClient = [IO.Pipes.NamedPipeClientStream]::new('.', $pipe, 'InOut', 'Asynchronous')
+        $pipeClient = [IO.Pipes.NamedPipeClientStream]::new('.', $PipeName, 'InOut', 'Asynchronous')
         try { $pipeClient.Connect(250); return $pipeClient }
         catch { $pipeClient.Dispose(); throw }
     }
     $socket = [Net.Sockets.Socket]::new('Unix', 'Stream', 'Unspecified')
     try {
-        $socket.Connect([Net.Sockets.UnixDomainSocketEndPoint]::new($socketPath))
+        $socket.Connect([Net.Sockets.UnixDomainSocketEndPoint]::new($SocketPath))
         return [Net.Sockets.NetworkStream]::new($socket, $true)
     }
     catch { $socket.Dispose(); throw }
 }
-
 function Send-Frame($Stream, [hashtable] $Fields, [switch] $Fragment) {
     $body = [Text.Encoding]::UTF8.GetBytes(($Fields | ConvertTo-Json -Depth 6 -Compress))
     $header = [BitConverter]::GetBytes([Net.IPAddress]::HostToNetworkOrder($body.Length))
@@ -98,6 +104,76 @@ function Invoke-Request([hashtable] $Fields, [string] $Sequence) {
     return Read-Frame $owner
 }
 
+# ---- Default Host: exact staged 1.2; 1.1, 1.0 and missing fields are rejected before any
+# round journal, owner or stream is created. The development allowance is tested on the main Host.
+$defaultWork = [IO.Directory]::CreateTempSubdirectory('netdm-ipc-default-').FullName
+$defaultPipe = 'netdm-default-' + [guid]::NewGuid().ToString('N')
+$defaultSocket = Join-Path $defaultWork 'core.sock'
+$defaultResearch = Join-Path $defaultWork 'research'
+$defaultProbe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$defaultProbe.Start(); $defaultHttpPort = $defaultProbe.LocalEndpoint.Port; $defaultProbe.Stop()
+$defaultLaunch = [Diagnostics.ProcessStartInfo]::new((Get-Command dotnet -ErrorAction Stop).Source)
+$defaultLaunch.ArgumentList.Add((Resolve-Path -LiteralPath $HostDll).Path)
+$defaultLaunch.UseShellExecute = $false
+$defaultLaunch.CreateNoWindow = $true
+$defaultLaunch.Environment['NETDM_IPC_MODE'] = 'v1'
+$defaultLaunch.Environment['NETDM_PIPE_NAME'] = $defaultPipe
+$defaultLaunch.Environment['NETDM_SOCKET_PATH'] = $defaultSocket
+$defaultLaunch.Environment['NetDM__HttpPort'] = "$defaultHttpPort"
+$defaultLaunch.Environment['Logging__LogLevel__Default'] = 'Error'
+$defaultLaunch.Environment['NetDM__ResearchDirectory'] = $defaultResearch
+$defaultHost = [Diagnostics.Process]::Start($defaultLaunch)
+try {
+    $defaultOwner = $null
+    for ($defaultTry = 0; $defaultTry -lt 100 -and $null -eq $defaultOwner; $defaultTry++) {
+        try { $defaultOwner = Open-NamedStream $defaultPipe $defaultSocket }
+        catch { Start-Sleep -Milliseconds 50 }
+    }
+    Assert-True ($null -ne $defaultOwner) 'default-mode IPC endpoint ready'
+    $defaultOwner.Dispose()
+    $defaultHello = @{ id = 'hello'; op = 'hello'; protocolMajor = 1; protocolMinor = 2
+        serverId = 'default-β'; roundEpoch = [guid]::NewGuid().ToString() }
+    foreach ($badVersion in @(
+            @{ Name = 'old staged 1.1'; Field = 'protocolMinor'; Value = 1 },
+            @{ Name = 'development 1.0 without opt-in'; Field = 'protocolMinor'; Value = 0 })) {
+        $probe = Open-NamedStream $defaultPipe $defaultSocket
+        try {
+            $badHello = $defaultHello.Clone()
+            $badHello[$badVersion.Field] = $badVersion.Value
+            Send-Frame $probe $badHello
+            $reply = Read-Frame $probe
+            Assert-True ($reply.error -ceq 'unsupported_protocol') "default Host rejects $($badVersion.Name): $($reply | ConvertTo-Json -Compress)"
+        }
+        finally { $probe.Dispose() }
+    }
+    foreach ($missingField in @('protocolMinor', 'protocolMajor')) {
+        $probe = Open-NamedStream $defaultPipe $defaultSocket
+        try {
+            $missing = $defaultHello.Clone()
+            $missing.Remove($missingField)
+            Send-Frame $probe $missing
+            $reply = Read-Frame $probe
+            Assert-True ($reply.error -ceq 'unsupported_protocol') "missing $missingField is not inferred: $($reply | ConvertTo-Json -Compress)"
+        }
+        finally { $probe.Dispose() }
+    }
+    $journal = Join-Path $defaultResearch ("research-{0}.journal" -f ([guid]$defaultHello.roundEpoch).ToString('N'))
+    Assert-True (-not (Test-Path -LiteralPath $journal)) 'a rejected hello opens no round journal'
+    $probe = Open-NamedStream $defaultPipe $defaultSocket
+    try {
+        Send-Frame $probe $defaultHello
+        $reply = Read-Frame $probe
+        Assert-True ($reply.ok -and $reply.session.protocolMinor -eq 2 -and $reply.streamId) `
+            "default Host accepts the exact 1.2 pair: $($reply | ConvertTo-Json -Compress)"
+    }
+    finally { $probe.Dispose() }
+}
+finally {
+    if (-not $defaultHost.HasExited) { $defaultHost.Kill($true); $defaultHost.WaitForExit() }
+    $defaultHost.Dispose()
+    Remove-Item -LiteralPath $defaultWork -Recurse -Force -ErrorAction SilentlyContinue
+}
+# ---- Main Host: explicit development mode for the first framed 1.0 phase.
 $hostProcess = [Diagnostics.Process]::Start($launch)
 $owner = $visitor = $null
 try {
@@ -115,12 +191,29 @@ try {
     $session = Read-Frame $owner
     Assert-True ($session.ok -and $session.session.maxFrameBytes -eq 1048576 -and
         $session.session.serverId -ceq $hello.serverId -and $session.nextSequence -is [string]) 'fragmented UTF-8 hello'
+    Assert-True ($session.session.protocolMajor -eq 1 -and $session.session.protocolMinor -eq 0) `
+        'the explicit development 1.0 mode is confirmed in the welcome'
 
     $visitor = Open-Stream
     Send-Frame $visitor @{ op = 'game_reset'; ownerFence = $session.session.ownerFence
         streamId = $session.streamId; commandSequence = '1' }
     Assert-True ((Read-Frame $visitor).error -ceq 'owner_required') 'cannot replay owner tokens on another connection'
     $visitor.Dispose()
+    $ownerStream = $session.streamId
+    $ownerFence = $session.session.ownerFence
+    foreach ($badMinor in @(@{ Name = 'old staged 1.1'; Value = 1 }, @{ Name = 'development 1.0 on the default path'; Value = $null })) {
+        $visitor = Open-Stream
+        try {
+            $badHello = $hello.Clone()
+            if ($null -eq $badMinor.Value) { $badHello.Remove('protocolMinor') }
+            else { $badHello.protocolMinor = $badMinor.Value }
+            Send-Frame $visitor $badHello
+            $reply = Read-Frame $visitor
+            Assert-True ($reply.error -ceq 'unsupported_protocol') "active owner survives $($badMinor.Name): $($reply | ConvertTo-Json -Compress)"
+        }
+        finally { $visitor.Dispose() }
+    }
+    # The very next owner command (sequence 1) proves the rejected hellos did not change the owner or stream.
     $visitor = Open-Stream
     Send-Frame $visitor $hello
     Assert-True ((Read-Frame $visitor).error -ceq 'owner_busy') 'single owner'
@@ -182,7 +275,7 @@ try {
     Assert-True ((Invoke-Request @{ op = 'game_stats' } '1').game.nodes -eq 0) 'reconnected graph is empty'
 
     $owner.Dispose()
-    $hello.protocolMinor = 1
+    $hello.protocolMinor = 2
     $session = $null
     for ($attempt = 0; $attempt -lt 20; $attempt++) {
         $owner = Open-Stream
@@ -192,7 +285,7 @@ try {
         $owner.Dispose()
         Start-Sleep -Milliseconds 50
     }
-    Assert-True ($session.ok -and $session.session.protocolMinor -eq 1) 'staged protocol negotiation'
+    Assert-True ($session.ok -and $session.session.protocolMinor -eq 2) 'staged protocol negotiation (1.2)'
     $readiness = Get-GameReadiness
     Assert-True ($readiness.Status -eq 503 -and $readiness.Body.phase -ceq 'awaiting_snapshot') 'game unready before snapshot'
     $initialStream = $session.streamId
@@ -221,10 +314,23 @@ try {
     $published = Invoke-Request $ready '10'
     Assert-True ($published.ok -and $published.streamId -cne $initialStream) 'snapshot publication rotates stream'
     $session['streamId'] = $published.streamId
-    Assert-True ((Invoke-Request @{ op = 'game_stats' } '11').game.nodes -eq 2) 'candidate and deltas published together'
+    $oldStagedHello = $hello.Clone()
+    $oldStagedHello.protocolMinor = 1
+    $oldStagedHello.roundEpoch = [guid]::NewGuid().ToString()
+    $visitor = Open-Stream
+    try {
+        Send-Frame $visitor $oldStagedHello
+        Assert-True ((Read-Frame $visitor).error -ceq 'unsupported_protocol') 'an old staged client cannot enter a live 1.2 round'
+    }
+    finally { $visitor.Dispose(); $visitor = $null }
+    $oldStagedJournal = Join-Path $work 'research' "research-$(([guid]$oldStagedHello.roundEpoch).ToString('N')).journal"
+    Assert-True (-not (Test-Path -LiteralPath $oldStagedJournal)) 'the obsolete client does not open another round'
+    $ownerStats = Invoke-Request @{ op = 'game_stats' } '11'
+    Assert-True ($ownerStats.ok -and $ownerStats.streamId -ceq $published.streamId -and $ownerStats.game.nodes -eq 2) 'candidate and deltas stay published after the rejected hello'
     $readiness = Get-GameReadiness
     Assert-True ($readiness.Status -eq 200 -and $readiness.Body.phase -ceq 'ready' -and
         $readiness.Body.streamId -ceq $published.streamId -and $readiness.Body.lastFactSequence -ceq '11') 'publication makes game ready'
+    Write-Host 'NETDM_STAGED_OWNER_FENCING_PASS'
 
     # Fault matrix: a silent DM must not keep gameplay admission open.
     Start-Sleep -Milliseconds 5300
@@ -384,6 +490,80 @@ try {
     Assert-True ($null -ne $descriptor -and $descriptor.command -ceq 'directory.describe' -and $descriptor.payload.instance -ceq 'pump-1' -and
         $descriptor.payload.commands -ceq 'set_power') 'descriptor returns over the network'
     Assert-True ((Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $descriptor.deliveryId; applied = $true }) }).ok) 'console ACKs descriptor'
+    # D-035: the exact request emitted by both DM codecs must cross the network and return its receipt.
+    $goldenFixture = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'fixtures/ipc/golden-codec-1.2.json') | ConvertFrom-Json -AsHashtable
+    $goldenCases = @{}
+    foreach ($case in $goldenFixture.cases) { $goldenCases.Add($case.name, $case.wire) }
+    $effect = $goldenCases.invoke_effect
+    $effectSender = @{ endpoint = $effect.endpoint; generation = $effect.generation }
+    $effectDoor = @{ endpoint = $effect.instance; generation = '1' }
+    Assert-True ((Invoke-Next (@{ op = 'endpoint_attach'; a = '1' } + $effectSender)).ok) 'attach effect sender'
+    Assert-True ((Invoke-Next (@{ op = 'endpoint_attach'; a = '3' } + $effectDoor)).ok) 'attach effect provider'
+    Assert-True ((Invoke-Next (@{ op = 'service_register'; instance = $effect.instance; serviceType = 'machine.door'
+        schema = 'machine.door_set'; major = 1; minor = 0 } + $effectDoor)).ok) 'register effect provider'
+    $wrongEffectStream = $effect.Clone()
+    $wrongEffectStream.streamId = $oldStream
+    Assert-True ((Invoke-Request $wrongEffectStream "$($script:seq + 1)").error -ceq 'stream_changed') 'an old stream cannot invoke an effect'
+    $zeroIntent = $effect.Clone()
+    $zeroIntent.intent = 0
+    Assert-True ((Invoke-Next $zeroIntent).error -ceq 'invalid_request') 'a zero intent cannot invoke an effect'
+    $effectFirst = Invoke-Next ($effect.Clone())
+    Assert-True ($effectFirst.ok -and $effectFirst.result.value.outcome -ceq 'pending') 'invoke_effect accepted'
+    $effectOperation = $effectFirst.result.value.operationId
+    $effectAgain = Invoke-Next ($effect.Clone())
+    Assert-True ($effectAgain.ok -and $effectAgain.result.status -ceq 'duplicate' -and
+        $effectAgain.result.value.operationId -ceq $effectOperation) 'the same intent is a duplicate'
+    $changed = $effect.Clone()
+    $changed.arguments = @{ press = $effect.arguments.press; state = 'closed' }
+    Assert-True ((Invoke-Next $changed).result.status -ceq 'idempotency_conflict') `
+        'changed arguments under the same intent conflict'
+    $nextIntent = $effect.Clone()
+    $nextIntent.intent = 102
+    $nextIntent.idempotencyKey = 'effect-2'
+    $nextIntent.arguments = @{ press = 'golden-press-2'; state = 'closed' }
+    $effectNext = Invoke-Next $nextIntent
+    Assert-True ($effectNext.ok -and $effectNext.result.value.outcome -ceq 'pending' -and
+        $effectNext.result.value.operationId -cne $effectOperation) 'a higher intent starts a distinct effect'
+    $staleIntent = $effect.Clone()
+    $staleIntent.intent = 101
+    $staleIntent.idempotencyKey = 'effect-3'
+    Assert-True ((Invoke-Next $staleIntent).result.status -ceq 'stale_sequence') `
+        'a lower intent is stale'
+
+    $effectCommands = @{
+        $effectOperation = $effect.arguments
+        ($effectNext.result.value.operationId) = $nextIntent.arguments
+    }
+    foreach ($i in 1..2) {
+        $delivered = Wait-Item $effectDoor.endpoint 'command'
+        Assert-True ($null -ne $delivered -and $delivered.operationId -and $delivered.command -ceq 'set_state' -and
+            $delivered.producer -ceq $effectSender.endpoint -and $effectCommands.ContainsKey($delivered.operationId)) `
+            'each admitted effect must reach the provider once'
+        $expected = $effectCommands[$delivered.operationId]
+        $effectCommands.Remove($delivered.operationId)
+        Assert-True ($delivered.payload.state -ceq $expected.state -and $delivered.payload.press -ceq $expected.press) `
+            'the delivered effect keeps its original arguments'
+        $effectAck = (Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $delivered.deliveryId; applied = $true
+            result = ($expected + @{ changed = $true }) }) }).result.acks[0]
+        Assert-True ($effectAck.state -ceq 'applied') 'the provider ACKs its effect'
+        $receipt = Wait-Item $effectSender.endpoint 'result'
+        Assert-True ($null -ne $receipt -and $receipt.operationId -ceq $delivered.operationId -and
+            $receipt.outcome -ceq 'applied' -and $receipt.payload.press -ceq $expected.press -and
+            $receipt.payload.state -ceq $expected.state -and $receipt.payload.changed) 'the sender receives its typed effect receipt'
+        Assert-True ((Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $receipt.deliveryId; applied = $true }) }).ok) `
+            'the sender ACKs the receipt'
+    }
+    $effectDone = Invoke-Next ($effect.Clone())
+    Assert-True ($effectDone.result.status -ceq 'duplicate' -and $effectDone.result.value.operationId -ceq $effectOperation -and
+        $effectDone.result.value.outcome -ceq 'applied' -and $effectDone.result.value.result -ceq 'delivered') 'a retry reads the terminal receipt'
+    Assert-True ((Invoke-Next @{ op = 'endpoint_attach'; a = '1'; endpoint = $effectSender.endpoint; generation = '2' }).ok) `
+        'replace the effect sender generation'
+    $staleIntent.intent = 103
+    Assert-True ((Invoke-Next $staleIntent).error -ceq 'stale_generation') 'an old endpoint generation cannot invoke an effect'
+    $effectPage = (Invoke-Next @{ op = 'delivery_poll'; afterSequence = '0'; limit = 16 }).result
+    Assert-True (-not ($effectPage.items | Where-Object { $_.recipient -ceq $effectDoor.endpoint -or $_.recipient -ceq $effectSender.endpoint })) `
+        'effect retries and rejected requests leave no extra command or receipt'
+    Write-Host 'NETDM_SCOPED_EFFECT_IPC_PASS'
 
     $camera = @{ endpoint = 'camera-provider'; generation = '1' }
     $cameraConsole = @{ endpoint = 'camera-console'; generation = '1' }
@@ -626,13 +806,14 @@ try {
     $researchService = @{ op = 'service_register'; instance = 'research.srv1'; serviceType = 'research.server'; schema = 'research.status'; major = 1; minor = 0 }
     Assert-True ((Invoke-Next ($researchService + $serverEndpoint)).ok) 'register research server service'
     Assert-True ((Invoke-Next @{ op = 'heartbeat'; snapshotId = 'svc'; factSequence = '13' }).ok) 'heartbeat before purchase'
-    $buy = @{ op = 'invoke'; instance = 'research.srv1'; command = 'research'; idempotencyKey = 'buy-1'
+    $purchaseStream = $session.streamId
+    $buy = @{ op = 'invoke_effect'; instance = 'research.srv1'; command = 'research'; idempotencyKey = 'buy-1'; intent = 1
         arguments = @{ node = 'engineering'; quote = 300; revision = 1 }; trafficClass = 1; timeoutTicks = 60 }
-    Assert-True ((Invoke-Next ($buy.Clone() + $console)).ok) 'purchase sent from the console'
+    Assert-True ((Invoke-Next ($buy + $console)).ok) 'scoped purchase sent from the console'
     $bought = Wait-Research 'console-1'
     Assert-True ($null -ne $bought -and $bought.payload.outcome -ceq 'researched' -and $bought.payload.available -eq 100 -and
         $bought.producer -ceq 'rdserver-1') 'the server answers over the network'
-    Assert-True ((Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $bought.deliveryId; applied = $true }) }).ok) 'console ACKs the purchase'
+    # Leave this result unacknowledged before changing the stream.
     $storage = Get-Storage 'srv1'
     Assert-True ($storage.available[$general] -eq 100 -and $storage.revision -eq 2 -and $storage.unlocked -eq 2) 'the purchase spent the server wallet'
     $state = (Invoke-Next @{ op = 'research_state'; payload = @{} }).result
@@ -644,7 +825,44 @@ try {
         $owed.effects[0].node -ceq 'engineering' -and $owed.effects[0].price -eq 300) 'the purchase carries its world effect'
     Assert-True ((Invoke-Next @{ op = 'research_effects'; payload = @{} }).result.pending -eq 1) 'reading the outbox settles nothing'
 
+    function Publish-ResearchSnapshot([string] $Snapshot, [string] $FactSequence = '0') {
+        Assert-True ((Invoke-Next @{ op = 'snapshot_begin'; snapshotId = $Snapshot; profile = 'apc_map'
+            chunkCount = 1; factCount = $mapFacts.Count; factSequence = $FactSequence }).ok) 'research resync begin'
+        Assert-True ((Invoke-Next @{ op = 'snapshot_chunk'; snapshotId = $Snapshot; chunkIndex = 0; factsJson = $chain; digest = $chainDigest }).ok) 'research resync chunk'
+        Assert-True ((Invoke-Next @{ op = 'snapshot_commit'; snapshotId = $Snapshot; digest = (Get-Digest $chainDigest) }).ok) 'research resync commit'
+        $ready = Invoke-Next @{ op = 'snapshot_ready'; snapshotId = $Snapshot; factSequence = $FactSequence }
+        Assert-True ($ready.ok -and $ready.streamId -cne $session.streamId) 'research resync publishes a new stream'
+        $session['streamId'] = $ready.streamId
+        Assert-True ((Invoke-Next (@{ op = 'endpoint_attach'; a = '1' } + $console)).ok) 'console reattaches'
+        Assert-True ((Invoke-Next (@{ op = 'endpoint_attach'; a = '3' } + $serverEndpoint)).ok) 'research server reattaches'
+        Assert-True ((Invoke-Next ($researchService + $serverEndpoint)).ok) 'research service registers in the new stream'
+        Assert-True ((Invoke-Next @{ op = 'heartbeat'; snapshotId = $Snapshot; factSequence = $FactSequence }).ok) 'heartbeat before research retry'
+    }
+    function Confirm-ResearchRetry([string] $Context) {
+        $admitted = Invoke-Next ($buy + $console)
+        Assert-True ($admitted.ok -and $admitted.result.status -ceq 'ok') "$Context admits the intent in its new transport scope"
+        $retried = Wait-Research $console.endpoint
+        Assert-True ($null -ne $retried -and $retried.operationId -ceq $admitted.result.value.operationId -and
+            $retried.payload.outcome -ceq $bought.payload.outcome -and $retried.payload.node -ceq $bought.payload.node -and
+            $retried.payload.available -eq $bought.payload.available -and $retried.payload.revision -eq $bought.payload.revision -and
+            $retried.payload.price -eq $bought.payload.price) "$Context returns the original purchase receipt"
+        Assert-True ((Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $retried.deliveryId; applied = $true }) }).ok) 'research retry ACKed'
+        $after = Get-Storage 'srv1'
+        $totals = (Invoke-Next @{ op = 'research_state'; payload = @{} }).result.totals
+        Assert-True ($after.available[$general] -eq 100 -and $after.revision -eq 2 -and $after.unlocked -eq 2 -and
+            $totals.balanced -and $totals.spent[$general] -eq 300) "$Context has one debit and one unlock"
+        $effects = (Invoke-Next @{ op = 'research_effects'; payload = @{} }).result
+        Assert-True ($effects.pending -eq 1 -and @($effects.effects).Count -eq 1 -and
+            $effects.effects[0].id -ceq $owed.effects[0].id) "$Context preserves the single outbox effect"
+    }
+
+    Publish-ResearchSnapshot 'svc-rotation' '13'
+    $staleBuy = $buy + $console + @{ streamId = $purchaseStream }
+    Assert-True ((Invoke-Request $staleBuy "$($script:seq + 1)").error -ceq 'stream_changed') 'the old stream cannot replay the purchase'
+    Confirm-ResearchRetry 'stream rotation'
+
     # The Host process dies; the same round reconnects and replays the journal.
+
     $owner.Dispose()
     $owner = $null
     $hostProcess.Kill($true)
@@ -675,23 +893,8 @@ try {
     $catalogAgain = Send-Catalog
     Assert-True ($catalogAgain.ok -and $catalogAgain.result.status -ceq 'duplicate') 'the recorded catalog is accepted again'
     Assert-True ((Invoke-Next $income.Clone()).result.statuses[0] -ceq 'duplicate') 'a recorded interval is not paid again'
-    Assert-True ((Invoke-Next @{ op = 'snapshot_begin'; snapshotId = 'svc2'; profile = 'apc_map'
-        chunkCount = 1; factCount = $mapFacts.Count; factSequence = '0' }).ok) 'resync begin'
-    Assert-True ((Invoke-Next @{ op = 'snapshot_chunk'; snapshotId = 'svc2'; chunkIndex = 0; factsJson = $chain; digest = $chainDigest }).ok) 'resync chunk'
-    Assert-True ((Invoke-Next @{ op = 'snapshot_commit'; snapshotId = 'svc2'; digest = (Get-Digest $chainDigest) }).ok) 'resync commit'
-    $ready = Invoke-Next @{ op = 'snapshot_ready'; snapshotId = 'svc2'; factSequence = '0' }
-    Assert-True ($ready.ok) 'resync ready'
-    $session['streamId'] = $ready.streamId
-    Assert-True ((Invoke-Next (@{ op = 'endpoint_attach'; a = '1' } + $console)).ok) 'console reattaches'
-    Assert-True ((Invoke-Next (@{ op = 'endpoint_attach'; a = '3' } + $serverEndpoint)).ok) 'server reattaches'
-    Assert-True ((Invoke-Next ($researchService + $serverEndpoint)).ok) 'server service registered again'
-    Assert-True ((Invoke-Next @{ op = 'heartbeat'; snapshotId = 'svc2'; factSequence = '0' }).ok) 'heartbeat before retry'
-    Assert-True ((Invoke-Next ($buy.Clone() + $console)).ok) 'the console retries the lost answer'
-    $retried = Wait-Research 'console-1'
-    Assert-True ($null -ne $retried -and $retried.payload.outcome -ceq 'researched' -and $retried.payload.available -eq 100 -and
-        $retried.payload.revision -eq 2) 'the retry returns the recorded purchase'
-    Assert-True ((Get-Storage 'srv1').available[$general] -eq 100) 'no second spend after the restart'
-    Assert-True ((Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $retried.deliveryId; applied = $true }) }).ok) 'retry ACKed'
+    Publish-ResearchSnapshot 'svc2'
+    Confirm-ResearchRetry 'Host restart'
     $more = @{ op = 'invoke'; instance = 'research.srv1'; command = 'research'; idempotencyKey = 'buy-2'
         arguments = @{ node = 'advanced'; quote = 500 }; trafficClass = 1; timeoutTicks = 60 }
     Assert-True ((Invoke-Next ($more + $console)).ok) 'second purchase sent'
@@ -707,6 +910,7 @@ try {
     Assert-True ((Invoke-Next @{ op = 'research_effects'; payload = @{ settle = @(@{ id = 'srv1/buy-1'; result = 'not a code' }) } }).error -ceq 'invalid_request') 'a malformed settlement is refused'
     $state = (Invoke-Next @{ op = 'research_state'; payload = @{} }).result
     Assert-True ($state.effects.pending -eq 0 -and $state.effects.settled.paid -eq 1) 'the settlement is part of the ledger state'
+    Write-Host 'NETDM_SCOPED_RESEARCH_RECEIPT_PASS'
 
     # P6: a second server of the same domain. Points move only by transfer (reserve on the source, the
     # authorization travels to the destination and commits once); knowledge moves by sync; disks hold knowledge.
@@ -873,6 +1077,7 @@ try {
     Assert-True ($fresh.ok -and $fresh.result.status -ceq 'ok') 'the new round binds its catalog'
     Assert-True ((Invoke-Next $register.Clone()).ok) 'and registers its server'
     Assert-True ((Invoke-Next @{ op = 'research_state'; payload = @{} }).result.recoveries -ge 1) 'the late open counts as a recovery'
+    Write-Host 'NETDM_RESEARCH_STORAGE_RECOVERY_PASS'
 
     # network.diagnostics: an APC answers about its own ports once the request reached it over the network.
     # The Host answers on the APC's behalf from the published world; the asker learns nothing without a route.
@@ -1236,6 +1441,43 @@ try {
         $items = (Invoke-Next @{ op = 'delivery_poll'; afterSequence = '0'; limit = 32 }).result.items | Where-Object { $_.recipient -ceq 'eng-1' -and $_.kind -ceq 'result' }
         foreach ($item in $items) { $null = Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $item.deliveryId; applied = $true }) } }
     }
+    $programsFile = Join-Path $work 'research' "programs-$(([guid]$blockedHello.roundEpoch).ToString('N')).json"
+    $checkpointObstacle = "$programsFile.tmp"
+    $programStatusUri = "http://127.0.0.1:$httpPort/api/research/status"
+    $beforeCheckpoint = (Invoke-RestMethod $programStatusUri -TimeoutSec 2).background.programs
+    # The temporary file cannot be opened while a directory occupies its name.
+    [void][IO.Directory]::CreateDirectory($checkpointObstacle)
+    try {
+        $blockedProgram = Invoke-Program 'start' @{ name = 'checkpoint-blocked'; source = 'invoke door.a set_state press=checkpoint-blocked state=open' }
+        Assert-True ($blockedProgram.status -ceq 'started') 'the program is admitted before the phase checkpoint'
+        for ($poll = 0; $poll -lt 8; $poll++) {
+            $checkpointRow = (Invoke-Shell 'programs | where name -eq checkpoint-blocked | select runs reason' '14').rows
+            if ($checkpointRow -ceq 'runs=0,reason=checkpoint unavailable' -or $checkpointRow -clike 'runs=1,*') { break }
+            Start-Sleep -Milliseconds 50
+        }
+        Assert-True ($checkpointRow -ceq 'runs=0,reason=checkpoint unavailable') "an unwritable checkpoint holds the original phase: $checkpointRow"
+        $retryWindow = [Diagnostics.Stopwatch]::StartNew()
+        $firstFault = (Invoke-RestMethod $programStatusUri -TimeoutSec 2).background.programs
+        Start-Sleep -Milliseconds 1250
+        $lastFault = (Invoke-RestMethod $programStatusUri -TimeoutSec 2).background.programs
+        $attempts = $lastFault.writes.passes - $firstFault.writes.passes
+        $maxAttempts = 1 + [Math]::Ceiling($retryWindow.Elapsed.TotalSeconds)
+        Assert-True ($attempts -ge 1 -and $attempts -le $maxAttempts) "checkpoint retry is bounded: $attempts attempts"
+        Assert-True ($lastFault.phases -eq $beforeCheckpoint.phases) 'no phase executes while its checkpoint fails'
+        $premature = (Invoke-Next @{ op = 'delivery_poll'; afterSequence = '0'; limit = 32 }).result.items |
+            Where-Object { $_.recipient -ceq 'dev-3' -and $_.kind -ceq 'command' -and $_.payload.press -ceq 'checkpoint-blocked' }
+        Assert-True ($null -eq $premature) 'checkpoint failure dispatches no door command'
+    }
+    finally {
+        [IO.Directory]::Delete($checkpointObstacle)
+    }
+    $afterCheckpoint = Take-DoorCommandAs $true -Press 'checkpoint-blocked'
+    Assert-True ($null -ne $afterCheckpoint) 'the same phase dispatches after storage recovers'
+    $checkpointRuns = (Invoke-Shell 'programs | where name -eq checkpoint-blocked | select state runs' '14').rows
+    Assert-True ($checkpointRuns -ceq 'state=done,runs=1' -and
+        (Invoke-RestMethod $programStatusUri -TimeoutSec 2).background.programs.phases -eq $beforeCheckpoint.phases + 1) "the retried phase runs once: $checkpointRuns"
+    Clear-Results
+    Assert-True ((Invoke-Program 'stop' @{ program = $blockedProgram.program } '14').status -ceq 'stopped') 'remove the checkpoint test program'
     $twoStep = "services -type machine.door | where instance -eq door.a | invoke set_state press=w1 state=open`nwait`n`$result | where outcome -eq applied | invoke set_state press=w2 state=closed"
     $started = Invoke-Program 'start' @{ name = 'open-then-close'; source = $twoStep }
     Assert-True ($started.status -ceq 'started' -and $started.program -gt 0) "a program starts: $($started | ConvertTo-Json -Compress)"
@@ -1288,6 +1530,15 @@ try {
 
     $broken = Invoke-Program 'start' @{ name = 'broken'; source = "self`nwait`nservices | explode" } '16'
     Assert-True ($broken.status -ceq 'unknown_command' -and $broken.position -gt 8 -and -not $broken.ContainsKey('program')) "a program is checked whole before it starts: $($broken | ConvertTo-Json -Compress)"
+    $watchSource = "observe atmos.test -key sample`r`n  on  events`r`nself`r`nwait`r`n  services | explode"
+    $watchError = Invoke-Program 'check' @{ name = 'watch-position'; source = $watchSource } '16'
+    Assert-True ($watchError.status -ceq 'unknown_command' -and
+        $watchError.position -eq $watchSource.IndexOf('explode') -and -not $watchError.ContainsKey('program')) "phase positions are relative to the original source: $($watchError | ConvertTo-Json -Compress)"
+    $ruleSource = "observe atmos.test -key sample`n  on  events | explode`nself"
+    $ruleError = Invoke-Program 'check' @{ name = 'rule-position'; source = $ruleSource } '16'
+    Assert-True ($ruleError.status -ceq 'unknown_command' -and
+        $ruleError.position -eq $ruleSource.IndexOf('explode') -and -not $ruleError.ContainsKey('program')) "rule positions are relative to the original source: $($ruleError | ConvertTo-Json -Compress)"
+    Write-Host 'NETDM_SHELL_SOURCE_POSITIONS_PASS'
     Assert-True ((Invoke-Program 'start' @{ name = 'bad-rule'; source = "on invoke door.a set_state press=x`nself" } '16').status -cne 'started') 'a rule watches with a read-only pipeline'
     Assert-True ((Invoke-Program 'start' @{ name = 'bad-branch'; source = "if links | first 0`nunknown-source`nend" } '16').status -ceq 'unknown_command') 'sources in skipped branches are checked before starting'
     Assert-True ((Invoke-Program 'start' @{ name = 'bad-action'; source = "if links | first 0`ninvoke door.a`nend" } '16').status -ceq 'invalid_argument') 'actions in skipped branches are checked before starting'
@@ -1385,13 +1636,28 @@ end
     $survivor = Invoke-Program 'start' @{ name = 'survivor'; source = "on links | where state -ne up`ninvoke netdiag.apc2 link_state reason=refresh" } '20'
     Assert-True ($survivor.status -ceq 'started') 'the surviving rule starts'
     Start-Sleep -Milliseconds 1600
-    $programsFile = Join-Path $work 'research' "programs-$(([guid]$blockedHello.roundEpoch).ToString('N')).json"
     Assert-True ((Test-Path -LiteralPath $programsFile) -and (Get-Content -Raw -LiteralPath $programsFile) -clike '*"survivor"*') 'the rule is written next to the round journal'
     $owner.Dispose()
     $owner = $null
     $hostProcess.Kill($true)
     $hostProcess.WaitForExit()
     $hostProcess.Dispose()
+    # Preserve the real watcher and append a second record representing a crash after its checkpoint.
+    $savedPrograms = Get-Content -Raw -LiteralPath $programsFile | ConvertFrom-Json -AsHashtable
+    $savedSurvivor = $savedPrograms.Programs | Where-Object Name -ceq 'survivor' | Select-Object -First 1
+    Assert-True ($savedSurvivor.Id -eq $survivor.program) 'the watcher is present in the checkpoint fixture'
+    $interrupted = $savedSurvivor | ConvertTo-Json -Depth 16 | ConvertFrom-Json -AsHashtable
+    $savedPrograms.NextId++
+    $interrupted.Id = $savedPrograms.NextId
+    $interrupted.Name = 'checkpoint-interrupted'
+    $interrupted.State = 'running'
+    $interrupted.Rule = $null
+    $interrupted.Runs = 1
+    $interrupted.InPhase = $true
+    $interrupted.Source = 'invoke netdiag.apc2 link_state reason=checkpoint-interrupted'
+    $interrupted.Phases = @($interrupted.Source)
+    $savedPrograms.Programs = @($savedPrograms.Programs) + @($interrupted)
+    Set-Content -LiteralPath $programsFile -Value ($savedPrograms | ConvertTo-Json -Depth 16) -Encoding utf8
     $hostProcess = [Diagnostics.Process]::Start($launch)
     for ($attempt = 0; $attempt -lt 100 -and $null -eq $owner; $attempt++) {
         try {
@@ -1423,11 +1689,15 @@ end
         major = 1; minor = 0 } + @{ endpoint = 'apc-2s'; generation = '1' })).ok) 'APC 2 offers its shell again'
     # The rule may come back throttled (the old process spent the device budget): the new minute releases it.
     for ($poll = 0; $poll -lt 20; $poll++) {
-        $back = Invoke-Shell 'programs | select program name state' '0'
+        $back = Invoke-Shell 'programs | where name -eq survivor | select program name state' '0'
         if ($back.rows -clike '*state=watching') { break }
         Start-Sleep -Milliseconds 250
     }
     Assert-True ($back.rows -ceq "program=$($survivor.program),name=survivor,state=watching") "the rule is back under its number: $($back.rows)"
+    $interruptedRow = (Invoke-Shell 'programs | where name -eq checkpoint-interrupted | select state runs reason' '0').rows
+    Assert-True ($interruptedRow -ceq 'state=done,runs=1,reason=phase outcome unknown after Host restart' -and
+        (Invoke-RestMethod $programStatusUri -TimeoutSec 2).background.programs.phases -eq 0) "the saved in-flight phase reports an unknown outcome without dispatch: $interruptedRow"
+    Assert-True ((Invoke-Program 'stop' @{ program = $interrupted.Id } '0').status -ceq 'stopped') 'remove the interrupted-phase fixture'
     Start-Sleep -Milliseconds 1500
     Clear-Results
     Assert-True ((Invoke-Next @{ op = 'world_delta'; snapshotId = 'svc3'; factSequence = '1'
@@ -1873,7 +2143,7 @@ function Get-RecordOffsets([byte[]] $Journal) {
     return $offsets
 }
 try {
-    $damageHello = @{ id = 'hello'; op = 'hello'; protocolMajor = 1; protocolMinor = 1
+    $damageHello = @{ id = 'hello'; op = 'hello'; protocolMajor = 1; protocolMinor = 2
         serverId = 'station-damage'; roundEpoch = [guid]::NewGuid().ToString() }
     $session = $null
     $owner = $null
@@ -1978,6 +2248,18 @@ try {
     Assert-True ((Send-Catalog).ok) 'the restored round binds its catalog again'
     Assert-True ((Invoke-Next $damageRegister.Clone()).ok) 'research accepts writes after the restore'
 
+    # NETRUN uses the live network after reconnect, including scan and presence travel.
+    Assert-True ((Invoke-Next @{ op = 'snapshot_begin'; snapshotId = 'dmg2'; profile = 'apc_map'
+        chunkCount = 1; factCount = $mapFacts.Count; factSequence = '0' }).ok) 'post-reconnect snapshot begin'
+    Assert-True ((Invoke-Next @{ op = 'snapshot_chunk'; snapshotId = 'dmg2'; chunkIndex = 0; factsJson = $chain
+        digest = $chainDigest }).ok) 'post-reconnect snapshot chunk'
+    Assert-True ((Invoke-Next @{ op = 'snapshot_commit'; snapshotId = 'dmg2'
+        digest = (Get-Digest $chainDigest) }).ok) 'post-reconnect snapshot commit'
+    $nrReady = Invoke-Next @{ op = 'snapshot_ready'; snapshotId = 'dmg2'; factSequence = '0' }
+    Assert-True ($nrReady.ok) 'post-reconnect snapshot ready'
+    $session['streamId'] = $nrReady.streamId
+    Assert-True ((Invoke-Next @{ op = 'heartbeat'; snapshotId = 'dmg2'; factSequence = '0' }).ok) 'post-reconnect heartbeat'
+
     # NETRUN: the digital layer lives in the same Host. A host is declared with its components, a
     # principal receives capabilities, actions run through one pipeline, and a revoke stops the next
     # action. None of this is a bypass: it is the authoritative digital state of the round.
@@ -1988,12 +2270,12 @@ try {
     Assert-True ($nr1.result.principal -eq $nr2.result.principal) 'a principal name maps to one identity'
     Assert-True ($nr1.result.principal -ne $nr3.result.principal) 'different names are different principals'
 
-    $deckDecl = @{ op = 'netrun_host'; payload = @{ name = 'netrun.deck'; class = 'Cyberdeck'; capacityCu = 40
+    $deckDecl = @{ op = 'netrun_host'; payload = @{ name = 'netrun.deck'; class = 'Cyberdeck'; capacityCu = 40; node = 1
         rateCu = 10; memorySlots = 4; storageBytes = 65536 } }
     $deck = Invoke-Next $deckDecl.Clone()
     Assert-True ($deck.ok -and $deck.result.status -ceq 'ok' -and $deck.result.generation -eq 1) "a host is declared: $($deck | ConvertTo-Json -Compress -Depth 4)"
     $deckHost = $deck.result.host
-    $secret = Invoke-Next @{ op = 'netrun_host'; payload = @{ name = 'netrun.secret'; class = 'Server'
+    $secret = Invoke-Next @{ op = 'netrun_host'; payload = @{ name = 'netrun.secret'; class = 'Server'; node = 2
         capacityCu = 4; rateCu = 1; security = 'Secure' } }
     $secretHost = $secret.result.host
     Assert-True ($secret.ok) 'a hardened host is declared'
@@ -2031,7 +2313,8 @@ try {
 
     $scan = Invoke-Next @{ op = 'netrun_execute'; payload = @{ principal = 'op-netrun'; action = 'net.scan'
         execution = $deckHost; target = $deckHost; key = 'nr-scan-1' } }
-    Assert-True ($scan.result.status -ceq 'committed' -and $scan.result.result -match 'netrun\.deck') 'discovery is served from the same pipeline'
+    Assert-True ($scan.result.status -ceq 'committed' -and $scan.result.result -match 'netrun\.deck') `
+        "the published deck is discovered through the action pipeline: $($scan | ConvertTo-Json -Compress -Depth 4)"
 
     $knowledge = Invoke-Next @{ op = 'netrun_knowledge'; payload = @{ principal = 'op-netrun'; limit = 16 } }
     $knownDeck = $knowledge.result.entries | Where-Object { $_.host -eq $deckHost } | Select-Object -First 1
@@ -2043,7 +2326,7 @@ try {
 
     # A host that was only scanned is visible but anonymous: the name appears once the identity is
     # established by an inspection. This is the projection the client draws, not a developer dump.
-    $other = Invoke-Next @{ op = 'netrun_host'; payload = @{ name = 'netrun.other'; class = 'Relay'
+    $other = Invoke-Next @{ op = 'netrun_host'; payload = @{ name = 'netrun.other'; class = 'Relay'; node = 2
         capacityCu = 4; rateCu = 1 } }
     $otherHost = $other.result.host
     Assert-True ((Invoke-Next @{ op = 'netrun_grant'; payload = @{ subject = 'op-netrun'; host = $otherHost
@@ -2130,10 +2413,10 @@ stop
     # LIFE-001 over the live Host: the round allocates the identity, the core moves with a new controlling
     # generation, and an action from the retired generation is refused.
     $lifeDeck = Invoke-Next @{ op = 'netrun_host'; payload = @{ name = 'netrun.lifedeck'; class = 'Cyberdeck'
-        capacityCu = 20; rateCu = 5; memorySlots = 4; node = 41; wired = $true } }
+        capacityCu = 20; rateCu = 5; memorySlots = 4; node = 1; wired = $true } }
     $lifeDeckId = $lifeDeck.result.host
     $lifeServer = Invoke-Next @{ op = 'netrun_host'; payload = @{ name = 'netrun.lifeserver'; class = 'Server'
-        capacityCu = 20; rateCu = 5; memorySlots = 4; storageBytes = 65536; node = 42; wired = $true } }
+        capacityCu = 20; rateCu = 5; memorySlots = 4; storageBytes = 65536; node = 2; wired = $true } }
     $lifeServerId = $lifeServer.result.host
     Assert-True ($lifeDeck.ok -and $lifeServer.ok) "two hosts are declared for a digital life: $($lifeDeck | ConvertTo-Json -Compress -Depth 4) / $($lifeServer | ConvertTo-Json -Compress -Depth 4)"
 
@@ -2150,9 +2433,9 @@ stop
     $entered = Invoke-Next @{ op = 'netrun_presence'; payload = @{ action = 'enter'; identity = $lifeId; host = $lifeDeckId } }
     Assert-True ($entered.ok -and $entered.result.state -ceq 'idle' -and $entered.result.host -eq $lifeDeckId) "the life enters where its core lives: $($entered | ConvertTo-Json -Compress -Depth 4)"
     $travelling = Invoke-Next @{ op = 'netrun_presence'; payload = @{ action = 'move'; identity = $lifeId; destination = $lifeServerId } }
-    Assert-True (($travelling.ok -and $travelling.result.state -ceq 'traveling' -and $travelling.result.hops -gt 0) -or (-not $travelling.ok -and $travelling.result.reason -ceq 'no_route')) "a move plans a route or says why not: $($travelling | ConvertTo-Json -Compress -Depth 4)"
+    Assert-True ($travelling.ok -and $travelling.result.state -ceq 'traveling' -and $travelling.result.hops -gt 0) "a move plans the published route: $($travelling | ConvertTo-Json -Compress -Depth 4)"
     $aborted = Invoke-Next @{ op = 'netrun_presence'; payload = @{ action = 'abort'; identity = $lifeId } }
-    Assert-True (($aborted.ok -and $aborted.result.state -ceq 'idle' -and $aborted.result.host -eq $lifeDeckId) -or (-not $aborted.ok -and $aborted.result.status -ceq 'not_traveling')) "the presence is grounded after the attempt: $($aborted | ConvertTo-Json -Compress -Depth 4)"
+    Assert-True ($aborted.ok -and $aborted.result.state -ceq 'idle' -and $aborted.result.host -eq $lifeDeckId) "the presence returns to its origin on abort: $($aborted | ConvertTo-Json -Compress -Depth 4)"
     $backup = Invoke-Next @{ op = 'netrun_life'; payload = @{ action = 'backup'; identity = $lifeId; host = $lifeServerId } }
     Assert-True ($backup.ok -and $backup.result.backup -gt 0) 'a backup is stored on a host with storage'
     $listed = Invoke-Next @{ op = 'netrun_life'; payload = @{ action = 'backups'; identity = $lifeId } }
@@ -2206,18 +2489,7 @@ stop
         execution = $deckHost; target = $deckHost; key = 'nr-inspect-3' } }
     Assert-True ($gone.result.status -ceq 'target_destroyed') 'a destroyed host is not a valid target'
 
-    # A reconnect drops the published snapshot by design, so transport commands need a new one to be
-    # admitted at all. Publish the same map again before testing a path that goes over the network.
-    Assert-True ((Invoke-Next @{ op = 'snapshot_begin'; snapshotId = 'dmg2'; profile = 'apc_map'
-        chunkCount = 1; factCount = $mapFacts.Count; factSequence = '0' }).ok) 'post-reconnect snapshot begin'
-    Assert-True ((Invoke-Next @{ op = 'snapshot_chunk'; snapshotId = 'dmg2'; chunkIndex = 0; factsJson = $chain
-        digest = $chainDigest }).ok) 'post-reconnect snapshot chunk'
-    Assert-True ((Invoke-Next @{ op = 'snapshot_commit'; snapshotId = 'dmg2'
-        digest = (Get-Digest $chainDigest) }).ok) 'post-reconnect snapshot commit'
-    $nrReady = Invoke-Next @{ op = 'snapshot_ready'; snapshotId = 'dmg2'; factSequence = '0' }
-    Assert-True ($nrReady.ok) 'post-reconnect snapshot ready'
-    $session['streamId'] = $nrReady.streamId
-    Assert-True ((Invoke-Next @{ op = 'heartbeat'; snapshotId = 'dmg2'; factSequence = '0' }).ok) 'post-reconnect heartbeat'
+    Assert-True ((Invoke-Next @{ op = 'heartbeat'; snapshotId = 'dmg2'; factSequence = '0' }).ok) 'world heartbeat before the door operation'
 
     # NETRUN → NETDM → provider: a NETRUN action does not move a door by itself. It states the intent as
     # the operator's own endpoint, the service runtime admits it for physical delivery, and the operation
@@ -2229,49 +2501,266 @@ stop
         schema = 'machine.door_state'; major = 1 } + $nrDoor)).ok) 'the door publishes its contract'
     $nrOperator = @{ endpoint = 'nr-op'; generation = '1' }
     Assert-True ((Invoke-Next (@{ op = 'endpoint_attach'; a = '1'; domain = 'station' } + $nrOperator)).ok) 'the operator joins the network'
+    # NET-007: use the same operation fields as the generated DM codec check.
+    $goldenEndpoint = $goldenCases.endpoint_attach
+    Assert-True ((Invoke-Next $goldenEndpoint).ok) 'the golden endpoint declaration is accepted by the Host parser'
+    Assert-True ((Invoke-Next $goldenCases.service_register).ok) 'the golden service declaration is accepted by the Host parser'
 
-    $nrDoorHost = Invoke-Next @{ op = 'netrun_host'; payload = @{ name = 'netrun.door'; class = 'Terminal'
-        capacityCu = 2; rateCu = 1; services = @{ 'machine.door' = 'door.nr' } } }
+    # The same golden endpoint enters a NETRUN deck on its node; leave closes the session and a late leave is refused.
+    $goldenDeck = Invoke-Next @{ op = 'netrun_host'; payload = @{ name = 'netrun.golden'; class = 'Cyberdeck'; node = [long]$goldenEndpoint.a
+        capacityCu = 10; rateCu = 2; memorySlots = 2 } }
+    Assert-True ($goldenDeck.ok -and $goldenDeck.result.host -gt 0) 'a deck for the golden endpoint is declared'
+    $goldenCases.presence_enter.payload.host = $goldenDeck.result.host
+    $goldenEnter = Invoke-Next $goldenCases.presence_enter
+    Assert-True ($goldenEnter.ok -and $goldenEnter.result.host -eq $goldenDeck.result.host -and $goldenEnter.result.identity -gt 0) `
+        "the golden operator enters at its deck: $($goldenEnter | ConvertTo-Json -Compress -Depth 4)"
+    $goldenLeave = Invoke-Next $goldenCases.presence_leave
+    Assert-True ($goldenLeave.ok) 'the golden operator leaves'
+    $goldenLateLeave = Invoke-Next $goldenCases.presence_leave
+    Assert-True (-not $goldenLateLeave.ok -and $goldenLateLeave.result.reason -ceq 'stale_operator_session') `
+        "a late golden leave is refused: $($goldenLateLeave | ConvertTo-Json -Compress -Depth 4)"
+
+    Assert-True ((Invoke-Next @{ op = 'endpoint_detach'; endpoint = $goldenEndpoint.endpoint; generation = $goldenEndpoint.generation }).ok) `
+        'the golden device detaches cleanly'
+
+    $nrDoorDeclaration = @{ name = 'netrun.door'; class = 'Terminal'; node = 2; provider = 'nr-door'
+        providerGeneration = 1; capacityCu = 2; rateCu = 1; services = @{ 'machine.door' = 'door.nr' } }
+    $nrDoorHost = Invoke-Next @{ op = 'netrun_host'; payload = $nrDoorDeclaration }
     Assert-True ($nrDoorHost.ok -and $nrDoorHost.result.status -ceq 'ok') 'a door host declares the service it publishes'
     $nrDoorId = $nrDoorHost.result.host
-    $nrDeck = Invoke-Next @{ op = 'netrun_host'; payload = @{ name = 'netrun.deck2'; class = 'Cyberdeck'
+    $nrDeck = Invoke-Next @{ op = 'netrun_host'; payload = @{ name = 'netrun.deck2'; class = 'Cyberdeck'; node = 1
         capacityCu = 20; rateCu = 5; memorySlots = 4 } }
     $nrDeckId = $nrDeck.result.host
     Assert-True ($nrDeck.ok -and $nrDeckId -gt 0) 'the operator declares a deck'
 
-    Assert-True ((Invoke-Next @{ op = 'netrun_grant'; payload = @{ subject = 'op-netrun'; host = $nrDeckId
-        category = 'Execution'; lifetimeMs = 120000 } }).ok) 'execution on the deck is granted'
-    Assert-True ((Invoke-Next @{ op = 'netrun_grant'; payload = @{ subject = 'op-netrun'; host = $nrDoorId
-        category = 'Control'; service = 'machine.door'; lifetimeMs = 120000 } }).ok) 'control of the door is granted'
+    Assert-True ((Invoke-Next (@{ op = 'service_register'; instance = 'netshell.nr-door'; serviceType = 'network.shell'
+        schema = 'shell.output'; major = 1 } + $nrDoor)).ok) 'the same device publishes another service'
+    $nrAuxiliary = $nrDoorDeclaration.Clone()
+    $nrAuxiliary.services = @{ 'network.shell' = 'netshell.nr-door' }
+    Assert-True ((Invoke-Next @{ op = 'netrun_host'; payload = $nrAuxiliary }).result.host -eq $nrDoorId) 'both device services share a digital host'
 
-    $doorSent = Invoke-Next @{ op = 'netrun_execute'; payload = @{ principal = 'op-netrun'; action = 'device.door.open'
-        execution = $nrDeckId; target = $nrDoorId; key = 'nr-door-1'; endpoint = 'nr-op'; generation = 1 } }
+    $nrActor = @{ principal = 'nrtester'; endpoint = 'nr-op'; generation = 1; session = 1 }
+    $entered = Invoke-Next @{ op = 'netrun_presence'; payload = (@{ action = 'enter'; host = $nrDeckId } + $nrActor) }
+    Assert-True ($entered.ok -and $entered.result.host -eq $nrDeckId) "the operator enters at the attached deck: $($entered | ConvertTo-Json -Compress -Depth 4)"
+
+    # A caller-supplied fingerprint cannot make a preset the same intent as an action.
+    $scanPayload = @{ operator = $true; action = 'net.scan'; intent = 100; key = 'unused'
+        fingerprint = 'untrusted-fingerprint' } + $nrActor
+    $scanned = Invoke-Next @{ op = 'netrun_execute'; payload = $scanPayload }
+    Assert-True ($scanned.result.status -ceq 'committed') "the operator scans its reachable network: $($scanned | ConvertTo-Json -Compress -Depth 4)"
+    $conflictingPreset = Invoke-Next @{ op = 'netrun_program'; payload = (@{ preset = 'close'; target = $nrDoorId
+        intent = $scanPayload.intent; fingerprint = $scanPayload.fingerprint; doorAccess = $true } + $nrActor) }
+    Assert-True (-not $conflictingPreset.ok -and $conflictingPreset.result.reason -ceq 'intent_conflict') `
+        "a preset cannot reuse an action's intent: $($conflictingPreset | ConvertTo-Json -Compress -Depth 4)"
+    $scanAgain = Invoke-Next @{ op = 'netrun_execute'; payload = (@{ operator = $true; action = 'net.scan'; intent = 100 } + $nrActor) }
+    Assert-True ($scanAgain.result.status -ceq 'committed' -and $scanAgain.result.operation -eq $scanned.result.operation) `
+        'an identical intent reads its original action outcome'
+
+    $direct = Invoke-Next (@{ op = 'invoke'; instance = 'door.nr'; command = 'netrun_control'; idempotencyKey = 'nr-direct'
+        arguments = @{ state = 'open' }; trafficClass = 1 } + $nrOperator)
+    Assert-True ($direct.error -ceq 'forbidden') 'an ordinary transport invocation cannot bypass the NETRUN authorizer'
+
+    $doorPayload = $goldenCases.operator_execute.payload
+    $doorPayload.target = $nrDoorId
+    $doorSent = Invoke-Next $goldenCases.operator_execute
     Assert-True ($doorSent.result.status -ceq 'accepted') "the door action is dispatched over the network: $($doorSent | ConvertTo-Json -Compress -Depth 4)"
     $doorOperation = $doorSent.result.operation
+    $doorAgain = Invoke-Next @{ op = 'netrun_execute'; payload = $doorPayload }
+    Assert-True ($doorAgain.result.status -ceq 'accepted' -and $doorAgain.result.operation -eq $doorOperation) `
+        'a pending door intent reads its original operation'
 
-    $delivered = $null
-    for ($poll = 0; $poll -lt 40 -and $null -eq $delivered; $poll++) {
-        $page = (Invoke-Next @{ op = 'delivery_poll'; afterSequence = '0'; limit = 32 }).result
-        $delivered = $page.items | Where-Object { $_.recipient -ceq 'nr-door' -and $_.kind -ceq 'command' -and
-            $_.instance -ceq 'door.nr' -and $_.command -ceq 'set_state' } | Select-Object -First 1
-        if ($null -eq $delivered) { Start-Sleep -Milliseconds 100 }
+    $delivered = Wait-Item 'nr-door' 'command'
+    Assert-True ($null -ne $delivered -and $delivered.command -ceq 'netrun_control' -and $delivered.instance -ceq 'door.nr' -and
+        $delivered.actor -ceq 'nrtester' -and $delivered.producer -ceq 'nr-op' -and $delivered.payload.state -ceq 'open') `
+        "the door receives the motion and its authenticated actor: $($delivered | ConvertTo-Json -Compress -Depth 4)"
+    Assert-True ($delivered.operatorSession -eq 1) 'the authenticated generation travels to DM'
+    $doorReplay = Wait-Item 'nr-door' 'command'
+    Assert-True ($null -ne $doorReplay -and $doorReplay.deliveryId -ceq $delivered.deliveryId -and
+        $doorReplay.operationId -ceq $delivered.operationId) 're-reading the lost command page keeps the action delivery identity'
+    $nrPanelRequest = @{ op = 'netrun_panel'; payload = (@{ operator = $true; hosts = 16; operations = 8 } + $nrActor) }
+    # Delay the provider's ACK past NETRUN's old 30-second timeout, within the transport's ACK window.
+    $delay = [Diagnostics.Stopwatch]::StartNew()
+    while ($delay.Elapsed.TotalSeconds -lt 31) {
+        Start-Sleep -Seconds 2
+        Assert-True ((Invoke-Next @{ op = 'heartbeat'; snapshotId = 'dmg2'; factSequence = '0' }).ok) 'world stays connected during the delayed ACK'
+        $pending = (Invoke-Next $nrPanelRequest).result.operations | Where-Object { $_.operation -eq $doorOperation }
+        Assert-True ($pending.status -ceq 'accepted') 'a delayed but live transport operation keeps its correlation'
     }
-    Assert-True ($null -ne $delivered -and $delivered.payload.press -ceq "nr$doorOperation" -and
-        $delivered.payload.state -ceq 'open') "the door receives the NETRUN intent as a real command: $($delivered | ConvertTo-Json -Compress -Depth 4)"
-    Assert-True ((Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $delivered.deliveryId; applied = $true }) }).ok) 'the door confirms that it applied the command'
+    $ack = (Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $delivered.deliveryId; applied = $true
+        result = @{ state = 'open'; changed = $true } }) }).result.acks[0]
+    Assert-True ($ack.state -ceq 'applied') 'the world confirms observed door state'
 
-    $stillPending = Invoke-Next @{ op = 'netrun_state'; payload = @{ limit = 16 } }
-    Assert-True ((Invoke-Next @{ op = 'netrun_execute'; payload = @{ principal = 'op-netrun'; action = 'device.door.open'
-        execution = $nrDeckId; target = $nrDoorId; key = 'nr-door-2' } }).result.status -ceq 'cooldown') 'the cooldown of the door action runs on game time'
-    $finished = Invoke-Next @{ op = 'netrun_complete'; payload = @{ operation = $doorOperation; status = 'committed' } }
-    Assert-True ($finished.result.status -ceq 'committed') 'the world report finishes the accepted operation'
-    Assert-True ((Invoke-Next @{ op = 'netrun_complete'; payload = @{ operation = $doorOperation; status = 'committed' } }).result.status -ceq 'invalid_state') 'a second report for the same operation changes nothing'
-    Assert-True ($null -ne $stillPending.result) 'the domain stayed readable through the whole exchange'
+    $stillPending = (Invoke-Next $nrPanelRequest).result.operations | Where-Object { $_.operation -eq $doorOperation }
+    Assert-True ($stillPending.status -ceq 'accepted') 'the provider ACK leaves the NETRUN result in transit'
+    $returned = Wait-Item 'nr-op' 'result'
+    Assert-True ($null -ne $returned -and $returned.operationId -ceq $delivered.operationId -and $returned.payload.state -ceq 'open') `
+        'the physical outcome returns from the device through the network'
+    Assert-True ((Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $returned.deliveryId; applied = $true }) }).ok) `
+        'the initiator accepts the routed result'
+
+    for ($poll = 0; $poll -lt 40; $poll++) {
+        $finished = (Invoke-Next $nrPanelRequest).result.operations | Where-Object { $_.operation -eq $doorOperation }
+        if ($finished.status -ceq 'committed') { break }
+        Start-Sleep -Milliseconds 100
+    }
+    Assert-True ($finished.status -ceq 'committed' -and ($finished.result | ConvertFrom-Json).state -ceq 'open') `
+        "the correlated report finishes the NETRUN operation: $($finished | ConvertTo-Json -Compress)"
+
+    # Run the closing preset after the confirmed manual action and the shared door cooldown.
+    $presetPayload = $goldenCases.operator_preset.payload
+    $presetPayload.target = $nrDoorId
+    $withoutIntent = $presetPayload.Clone()
+    $withoutIntent.Remove('intent')
+    Assert-True ((Invoke-Next @{ op = 'netrun_program'; payload = $withoutIntent }).error -ceq 'invalid_request') `
+        'a preset requires an intent number'
+    $invalidIntent = $doorPayload.Clone()
+    $invalidIntent.intent = 0
+    $invalidIntent.key = 'unused'
+    Assert-True ((Invoke-Next @{ op = 'netrun_execute'; payload = $invalidIntent }).error -ceq 'invalid_request') `
+        'an operator action requires a positive intent number'
+    $presetStart = Invoke-Next $goldenCases.operator_preset
+    Assert-True ($presetStart.ok -and $presetStart.result.status -ceq 'ok' -and $presetStart.result.process -gt 0) `
+        "the preset starts once: $($presetStart | ConvertTo-Json -Compress -Depth 4)"
+    $presetRepeat = Invoke-Next @{ op = 'netrun_program'; payload = $presetPayload }
+    Assert-True ($presetRepeat.ok -and $presetRepeat.result.status -ceq 'duplicate' -and
+        $presetRepeat.result.process -eq $presetStart.result.process) 'a repeated preset returns the original process'
+    $changedDoor = $doorPayload.Clone()
+    $changedDoor.action = 'device.door.close'
+    Assert-True ((Invoke-Next @{ op = 'netrun_execute'; payload = $changedDoor }).result.reason -ceq 'intent_conflict') `
+        'different door parameters conflict under a retained intent'
+    $doorReceipt = $doorPayload.Clone()
+    $doorReceipt.doorAccess = $false
+    $known = Invoke-Next @{ op = 'netrun_execute'; payload = $doorReceipt }
+    Assert-True ($known.result.status -ceq 'committed' -and $known.result.operation -eq $doorOperation -and
+        ($known.result.result | ConvertFrom-Json).state -ceq 'open') 'a newer preset and a change in access preserve the original action receipt'
+
+    $close = Wait-Item 'nr-door' 'command'
+    Assert-True ($null -ne $close -and $close.deliveryId -ne $delivered.deliveryId -and $close.payload.state -ceq 'closed') `
+        'the preset sends the new close intent through the transport'
+    $closeReplay = Wait-Item 'nr-door' 'command'
+    Assert-True ($null -ne $closeReplay -and $closeReplay.deliveryId -ceq $close.deliveryId -and
+        $closeReplay.operationId -ceq $close.operationId) 're-reading the lost command page keeps the preset delivery identity'
+    $closeAck = (Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $close.deliveryId; applied = $true
+        result = @{ state = 'closed'; changed = $true } }) }).result.acks[0]
+    Assert-True ($closeAck.state -ceq 'applied') 'the preset command is confirmed by the provider'
+    $closeResult = Wait-Item 'nr-op' 'result'
+    Assert-True ($null -ne $closeResult -and $closeResult.operationId -eq $close.operationId -and $closeResult.payload.state -ceq 'closed') `
+        'the preset outcome returns from the provider'
+    Assert-True ((Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $closeResult.deliveryId; applied = $true }) }).ok) `
+        'the operator accepts the preset outcome'
+
+    $later = $doorReceipt.Clone()
+    $later.intent = 166
+    Assert-True ((Invoke-Next @{ op = 'netrun_execute'; payload = $later }).result.status -ceq 'forbidden') `
+        'a new intent still checks physical access'
+    Assert-True ((Invoke-Next @{ op = 'netrun_execute'; payload = $doorPayload }).result.reason -ceq 'stale_intent') `
+        'an intent exactly 64 behind the last number cannot issue another command'
+    Assert-True ((Invoke-Next @{ op = 'netrun_program'; payload = $presetPayload }).result.process -eq $presetStart.result.process) `
+        'an intent 63 behind the last number still has its receipt'
+    Write-Host 'NETDM_OPERATOR_INTENT_PASS'
 
     # A principal that has not declared an endpoint cannot reach the world: the domain refuses before sending.
-    $unbound = Invoke-Next @{ op = 'netrun_execute'; payload = @{ principal = 'op-other'; action = 'device.door.open'
-        execution = $nrDeckId; target = $nrDoorId; key = 'nr-door-3' } }
-    Assert-True ($unbound.result.status -ceq 'forbidden') 'an action without an execution right is refused'
+    $unbound = Invoke-Next @{ op = 'netrun_execute'; payload = @{ operator = $true; principal = 'op-other'; action = 'device.door.open'
+        endpoint = 'nr-op'; generation = 1; session = 1; target = $nrDoorId; intent = 1; doorAccess = $true } }
+    Assert-True ($unbound.result.reason -ceq 'operator_not_ready') 'a different principal cannot reuse the bound endpoint'
+
+    $nrNewActor = $nrActor.Clone()
+    $nrNewActor.session = 2
+    $reentered = Invoke-Next @{ op = 'netrun_presence'; payload = (@{ action = 'enter'; host = $nrDeckId } + $nrNewActor) }
+    Assert-True ($reentered.ok -and $reentered.result.identity -ne $entered.result.identity) 'a fresh window on the same endpoint starts a fresh presence'
+    $oldLeave = Invoke-Next @{ op = 'netrun_presence'; payload = (@{ action = 'leave' } + $nrActor) }
+    Assert-True ($oldLeave.result.reason -ceq 'stale_operator_session') 'a late departure cannot close the replacement session'
+    $newView = (Invoke-Next @{ op = 'netrun_panel'; payload = (@{ operator = $true; operations = 8 } + $nrNewActor) }).result
+    Assert-True ($newView.presence.identity -eq $reentered.result.identity -and @($newView.operations).Count -eq 0) 'the replacement does not inherit the previous session history'
+    Assert-True ((Invoke-Next @{ op = 'netrun_program'; payload = $presetPayload }).result.reason -ceq 'operator_not_ready') `
+        'a replaced session cannot replay a preset'
+    Assert-True ((Invoke-Next @{ op = 'netrun_execute'; payload = (@{ operator = $true; action = 'net.scan'; intent = 1 } + $nrNewActor) }).result.status -ceq 'committed') `
+        'the replacement session starts a new intent sequence'
+
+    $independentGrant = Invoke-Next @{ op = 'netrun_grant'; payload = @{ subject = $nrActor.principal
+        host = $nrDeckId; category = 'execution' } }
+    Assert-True ($independentGrant.ok -and $independentGrant.result.grant -gt 0) 'an independent grant is issued on the same deck'
+    Assert-True ((Invoke-Next @{ op = 'netrun_presence'; payload = (@{ action = 'leave' } + $nrNewActor) }).ok) `
+        'the replacement operator leaves'
+    Assert-True ((Invoke-Next @{ op = 'netrun_revoke'; payload = @{ grant = $independentGrant.result.grant } }).ok) `
+        'the independent execution grant of the same principal survives leave'
+
+    Assert-True ((Invoke-Next @{ op = 'endpoint_attach'; endpoint = $nrOperator.endpoint; generation = '2'; a = '1'; domain = 'station' }).ok) `
+        'the operator endpoint is replaced'
+    $replacementActor = @{ principal = $nrActor.principal; endpoint = $nrOperator.endpoint; generation = 2; session = 3 }
+    Assert-True ((Invoke-Next @{ op = 'netrun_presence'; payload = (@{ action = 'enter'; host = $nrDeckId } + $replacementActor) }).ok) `
+        'the replacement endpoint enters with a new session'
+    $replacementDoor = @{ operator = $true; action = 'device.door.open'; target = $nrDoorId; intent = 1; doorAccess = $true } + $replacementActor
+    $staleGeneration = $replacementDoor.Clone()
+    $staleGeneration.generation = 1
+    Assert-True ((Invoke-Next @{ op = 'netrun_execute'; payload = $staleGeneration }).result.reason -ceq 'operator_not_ready') `
+        'a previous endpoint generation cannot present an effect for the current operator'
+    $oldStreamEffect = Invoke-Request @{ op = 'netrun_execute'; streamId = $oldStream; payload = $replacementDoor } "$($script:seq + 1)"
+    Assert-True (-not $oldStreamEffect.ok -and $oldStreamEffect.error -ceq 'stream_changed') `
+        'a previous stream cannot submit an effect for the current operator'
+    Assert-True ((Invoke-Next @{ op = 'netrun_panel'; payload = (@{ operator = $true; operations = 8 } + $replacementActor) }).ok) `
+        'the active stream remains usable at the same sequence after the rejection'
+    Write-Host 'NETDM_OPERATOR_FENCES_PASS'
+
+    # The loss scenario uses a separate operator so the earlier scan and door cooldowns do not affect it.
+    $lossActor = @{ principal = 'nr-loss'; endpoint = 'nr-loss-op'; generation = 1; session = 1 }
+    Assert-True ((Invoke-Next @{ op = 'endpoint_attach'; endpoint = $lossActor.endpoint; generation = '1'; a = '1'; domain = 'station' }).ok) `
+        'the loss scenario attaches its operator endpoint'
+    Assert-True ((Invoke-Next @{ op = 'netrun_presence'; payload = (@{ action = 'enter'; host = $nrDeckId } + $lossActor) }).ok) `
+        'the loss scenario starts its own operator session'
+    $lossScan = Invoke-Next @{ op = 'netrun_execute'; payload = (@{ operator = $true; action = 'net.scan'; intent = 1 } + $lossActor) }
+    Assert-True ($lossScan.ok -and $lossScan.result.status -ceq 'committed') `
+        "the operator discovers the door: $($lossScan | ConvertTo-Json -Compress -Depth 4)"
+    $lossDoor = @{ operator = $true; action = 'device.door.open'; target = $nrDoorId; intent = 2; doorAccess = $true } + $lossActor
+    $unconfirmed = Invoke-Next @{ op = 'netrun_execute'; payload = $lossDoor }
+    Assert-True ($unconfirmed.ok -and $unconfirmed.result.status -ceq 'accepted' -and $unconfirmed.result.operation -gt 0) `
+        "the current operator sends a valid command: $($unconfirmed | ConvertTo-Json -Compress -Depth 4)"
+    $presentedWithoutAck = Wait-Item 'nr-door' 'command'
+    Assert-True ($null -ne $presentedWithoutAck -and $presentedWithoutAck.producer -ceq $lossActor.endpoint -and
+        $presentedWithoutAck.operatorSession -eq $lossActor.session -and $presentedWithoutAck.payload.state -ceq 'open') `
+        'the device was presented with the unconfirmed command'
+    Assert-True ((Invoke-Next (@{ op = 'endpoint_detach' } + $nrDoor)).ok) 'the physical device disconnects'
+    for ($poll = 0; $poll -lt 40; $poll++) {
+        $uncertain = Invoke-Next @{ op = 'netrun_execute'; payload = $lossDoor }
+        if ($uncertain.result.status -cne 'accepted') { break }
+        Start-Sleep -Milliseconds 100
+    }
+    Assert-True ($uncertain.ok -and $uncertain.result.status -ceq 'unknown_outcome' -and
+        $uncertain.result.operation -eq $unconfirmed.result.operation -and -not $uncertain.result.result) `
+        "disconnect after presentation without an ACK preserves uncertainty on the original operation: $($uncertain | ConvertTo-Json -Compress -Depth 4)"
+    Write-Host 'NETDM_GOLDEN_OPERATOR_EFFECTS_PASS'
+
+    $nrDoor.generation = '2'
+    Assert-True ((Invoke-Next (@{ op = 'endpoint_attach'; a = '2'; domain = 'station' } + $nrDoor)).ok) 'the physical device returns with a new generation'
+    Assert-True ((Invoke-Next (@{ op = 'service_register'; instance = 'door.nr'; serviceType = 'machine.door'
+        schema = 'machine.door_state'; major = 1 } + $nrDoor)).ok) 'the replacement device publishes its service'
+    $nrDoorDeclaration.providerGeneration = 2
+    $rebound = Invoke-Next @{ op = 'netrun_host'; payload = $nrDoorDeclaration }
+    Assert-True ($rebound.ok -and $rebound.result.host -ne $nrDoorId) 'the same logical device rebinds to a fresh digital host'
+    $state = (Invoke-Next @{ op = 'netrun_state'; payload = @{ limit = 512 } }).result
+    Assert-True (-not ($state.hosts | Where-Object { $_.host -eq $nrDoorId })) 'the old digital host is retired'
+
+    $owner.Dispose()
+    $owner = $null
+    $nextRound = $damageHello.Clone()
+    $nextRound.roundEpoch = [guid]::NewGuid().ToString()
+    for ($attempt = 0; $attempt -lt 150 -and $null -eq $owner; $attempt++) {
+        try {
+            $owner = Open-Stream
+            Send-Frame $owner $nextRound
+            $session = Read-Frame $owner
+            if (-not $session.ok) { $owner.Dispose(); $owner = $null }
+        }
+        catch {
+            if ($null -ne $owner) { $owner.Dispose(); $owner = $null }
+            if ($damageHost.HasExited) { throw }
+        }
+        if ($null -eq $owner) { Start-Sleep -Milliseconds 50 }
+    }
+    Assert-True ($null -ne $owner -and $session.ok) 'the same Host negotiates a second round'
+    $script:seq = 0
+    $nextState = (Invoke-Next @{ op = 'netrun_state'; payload = @{} }).result
+    Assert-True (@($nextState.hosts).Count -eq 0 -and $nextState.operations -eq 0) 'the new round starts with an empty NETRUN runtime'
 
     Write-Host 'NETDM_IPC_PASS'
 }

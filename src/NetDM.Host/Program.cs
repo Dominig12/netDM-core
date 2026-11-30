@@ -1,3 +1,7 @@
+#if NETDM_SCHEDULER_PROFILE
+using System.Diagnostics;
+using System.Net;
+#endif
 using NetDM.Core;
 using NetDM.Host.Transport;
 using NetDM.Services;
@@ -6,17 +10,8 @@ using NetRun.Core;
 using NetRun.Observability;
 using NetRun.Runtime;
 
-var workingDirectory = Directory.GetCurrentDirectory();
-var projectDirectory = Directory.Exists(Path.Combine(workingDirectory, "wwwroot"))
-    ? workingDirectory
-    : Path.Combine(workingDirectory, "src", "NetDM.Host");
-var contentRoot = Directory.Exists(Path.Combine(projectDirectory, "wwwroot"))
-    ? projectDirectory : AppContext.BaseDirectory;
-var builder = WebApplication.CreateBuilder(new WebApplicationOptions
-{
-    Args = args,
-    ContentRootPath = contentRoot
-});
+var builder = WebApplication.CreateBuilder(args);
+
 // Deliberately localhost-only; this development observability endpoint has no authentication.
 var httpPort = builder.Configuration.GetValue("NetDM:HttpPort", 5087);
 var readinessPort = builder.Configuration.GetValue<int?>("NetDM:ReadinessPort");
@@ -35,6 +30,10 @@ else
     builder.WebHost.UseUrls($"http://127.0.0.1:{httpPort}");
 }
 var deployment = builder.Configuration.GetValue("NetDM:Deployment", false);
+#if NETDM_SCHEDULER_PROFILE
+if (deployment || readinessPort.HasValue)
+    throw new InvalidOperationException("The scheduler-profile build requires a local test launch.");
+#endif
 // Gameplay content is composed once: every content service is an instance with its own state. The
 // composition root owns the configuration knobs and the telemetry sink, not the content itself.
 var programWrites = new StageTimer();
@@ -65,9 +64,6 @@ builder.Services.AddHostedService(provider => provider.GetRequiredService<GameNe
 // knowledge of programs, and the service advances the scheduler after each domain tick.
 builder.Services.AddSingleton<ISimulationClock>(provider =>
     new QuantumClock(provider.GetRequiredService<GameNetworkService>()));
-builder.Services.AddSingleton(provider => new NetRunRuntime(provider.GetRequiredService<ISimulationClock>()));
-builder.Services.AddSingleton(provider => new ProgramScheduler(
-    provider.GetRequiredService<ISimulationClock>(), provider.GetRequiredService<NetRunRuntime>().Actions));
 builder.Services.AddSingleton<NetRunProjector>();
 builder.Services.AddSingleton<NetRunHostService>();
 builder.Services.AddHostedService(provider => provider.GetRequiredService<NetRunHostService>());
@@ -92,8 +88,6 @@ if (readinessPort.HasValue || deployment)
         await next(context);
     });
 }
-app.UseDefaultFiles();
-app.UseStaticFiles();
 
 app.MapGet("/api/metrics", (NetworkRuntime runtime, PriorityWorkScheduler scheduler) =>
 {
@@ -164,6 +158,7 @@ app.MapGet("/api/game/summary", (GameNetworkService game) =>
 
 // Transport, tick runner and service counters of the live game runtime, for diagnostics.
 app.MapGet("/api/game/status", (GameNetworkService game) => Results.Ok(game.Status()));
+app.MapGet("/api/game/netrun-metrics", (NetRunHostService netrun) => Results.Ok(netrun.Metrics()));
 
 // The round's research ledger: storages, wallets, conservation totals and journal recovery.
 app.MapGet("/api/research/status", (NetDM.Host.Research.ResearchHost research) => Results.Ok(research.Status()));
@@ -227,6 +222,41 @@ app.MapGet("/api/game/map", (GameNetworkService game,
 
 app.MapGet("/api/scheduler", (PriorityWorkScheduler scheduler) =>
     Results.Ok(scheduler.Capture()));
+
+#if NETDM_SCHEDULER_PROFILE
+if (builder.Configuration.GetValue("NetDM:SchedulerProfile", false))
+{
+    // NET-027 uses one bounded background burst on the same scheduler as the live fixture.
+    var loadStarted = 0;
+    app.MapPost("/api/diagnostics/scheduler/background", (HttpContext context, PriorityWorkScheduler scheduler) =>
+    {
+        if (context.Connection.RemoteIpAddress is not { } peer || !IPAddress.IsLoopback(peer))
+            return Results.NotFound();
+        if (Interlocked.Exchange(ref loadStarted, 1) != 0)
+            return Results.Conflict();
+
+        const int jobs = 128;
+        const int workMs = 2;
+        var accepted = 0;
+        for (var i = 0; i < jobs; i++)
+        {
+            if (!scheduler.TrySchedule(static token =>
+                {
+                    var started = Stopwatch.GetTimestamp();
+                    while (Stopwatch.GetElapsedTime(started).TotalMilliseconds < workMs)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        Thread.SpinWait(128);
+                    }
+                    return 0;
+                }, WorkPriority.Background, CancellationToken.None, out _))
+                break;
+            accepted++;
+        }
+        return Results.Ok(new { accepted, jobs, workMs, scheduler = scheduler.Capture() });
+    });
+}
+#endif
 
 // Report PID only over the localhost development observability endpoint.
 app.MapGet("/api/health", () => Results.Ok(new

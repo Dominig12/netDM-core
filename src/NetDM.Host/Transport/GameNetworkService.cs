@@ -376,6 +376,43 @@ public sealed class GameNetworkService : IHostedService, IAsyncDisposable, IGame
         return result;
     }
 
+    /// <summary>
+    /// Admits an effect against the same stream that passed the pipe fence. The intent sequence belongs to the sender.
+    /// </summary>
+    internal InvokeResult InvokeScoped(Guid streamId, EndpointKey initiator, string instance, string command,
+        long intent, string idempotencyKey, JsonElement arguments, int? timeoutTicks, PacketTrafficClass trafficClass)
+    {
+        Session session;
+        InvokeResult result;
+        lock (_sessionGate)
+        {
+            session = Current;
+            if (session.Packets.ReceiptStreamId != streamId)
+                return new InvokeResult(ServiceStatus.StaleSequence, null);
+            result = session.Services.InvokeScoped(initiator, instance, command, intent, idempotencyKey,
+                arguments, timeoutTicks, trafficClass);
+        }
+        DrainSubmissions(session);
+        return result;
+    }
+
+    internal InvokeResult InvokeTrusted(Session session, EndpointKey initiator, string instance, string command,
+        string idempotencyKey, JsonElement arguments, TrustedCommandPermit permit)
+    {
+        InvokeResult result;
+        lock (_sessionGate)
+        {
+            if (!ReferenceEquals(session, Current))
+                return new InvokeResult(ServiceStatus.UnknownEndpoint, null);
+            var nodes = session.Medium.Snapshot.Physical.Nodes;
+            if (!nodes.ContainsKey(permit.Source) || !nodes.ContainsKey(permit.Target))
+                return new InvokeResult(ServiceStatus.UnknownNode, null);
+            result = session.Services.InvokeTrusted(initiator, instance, command, idempotencyKey, arguments, permit);
+        }
+        DrainSubmissions(session);
+        return result;
+    }
+
     /// <summary>Network scan: probes to policy-visible providers, descriptors back.</summary>
     public DiscoverResult Discover(EndpointKey requester, string serviceType, string scanKey,
         PacketTrafficClass trafficClass)

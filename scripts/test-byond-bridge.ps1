@@ -11,7 +11,7 @@ $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot)
 
 function Assert-BridgeBin([string] $Directory) {
-    foreach ($name in "netdm_byond.dll", "netdm_bridge_test.exe") {
+    foreach ($name in "netdm_byond.dll", "netdm_bridge_test.exe", "netdm_limits_test.exe", "netdm_queues_test.exe") {
         if (-not (Test-Path -LiteralPath (Join-Path $Directory $name))) {
             throw "$name is missing in $Directory. Build it with native/byond/build.ps1 -Destination $Directory."
         }
@@ -66,6 +66,54 @@ try {
     if (-not $ready) { throw "NetDM.Host was not healthy; $hostLog" }
     & (Join-Path $bin "netdm_bridge_test.exe")
     if ($LASTEXITCODE -ne 0) { throw "BYOND Win32 native bridge test failed" }
+    # NET-021 exact boundary/lifecycle test: standalone x86 process, hosts its own pipe peer.
+    Write-Host "== Win32 ABI boundary limits"
+    $limitsInfo = [Diagnostics.ProcessStartInfo]::new((Resolve-Path (Join-Path $bin "netdm_limits_test.exe")).Path)
+    $limitsInfo.UseShellExecute = $false
+    $limitsInfo.CreateNoWindow = $true
+    $limitsInfo.RedirectStandardOutput = $true
+    $limitsInfo.RedirectStandardError = $true
+    $limits = [Diagnostics.Process]::Start($limitsInfo)
+    try {
+        $stdout = $limits.StandardOutput.ReadToEndAsync()
+        $stderr = $limits.StandardError.ReadToEndAsync()
+        $exited = $limits.WaitForExit(60000)
+        if (-not $exited) {
+            $limits.Kill()
+            $limits.WaitForExit()
+        }
+        $output = $stdout.GetAwaiter().GetResult()
+        Write-Host $output
+        Write-Host $stderr.GetAwaiter().GetResult()
+        if (-not $exited) { throw "BYOND Win32 ABI boundary limits test timed out" }
+        if ($limits.ExitCode -ne 0 -or $output -notmatch '(?m)^NETDM_LIMITS_PASS\r?$') {
+            throw "BYOND Win32 ABI boundary limits test failed"
+        }
+    } finally {
+        $limits.Dispose()
+    }
+    Write-Host "== Win32 queue byte budgets"
+    $queuesInfo = [Diagnostics.ProcessStartInfo]::new((Resolve-Path (Join-Path $bin "netdm_queues_test.exe")).Path)
+    $queuesInfo.UseShellExecute = $false
+    $queuesInfo.CreateNoWindow = $true
+    $queuesInfo.RedirectStandardOutput = $true
+    $queuesInfo.RedirectStandardError = $true
+    $queues = [Diagnostics.Process]::Start($queuesInfo)
+    try {
+        $stdout = $queues.StandardOutput.ReadToEndAsync()
+        $stderr = $queues.StandardError.ReadToEndAsync()
+        $exited = $queues.WaitForExit(60000)
+        if (-not $exited) { $queues.Kill(); $queues.WaitForExit() }
+        $output = $stdout.GetAwaiter().GetResult()
+        Write-Host $output
+        Write-Host $stderr.GetAwaiter().GetResult()
+        if (-not $exited) { throw "BYOND queue byte budget test timed out" }
+        if ($queues.ExitCode -ne 0 -or $output -notmatch '(?m)^NETDM_QUEUES_PASS\r?$') {
+            throw "BYOND queue byte budget test failed"
+        }
+    } finally {
+        $queues.Dispose()
+    }
 } catch {
     Write-Host "==== NetDM.Host stdout ===="
     if (Test-Path $hostLog) { Get-Content $hostLog -Tail 160 }

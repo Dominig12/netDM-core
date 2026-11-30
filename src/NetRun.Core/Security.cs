@@ -85,7 +85,7 @@ public sealed class CapabilityAuthority(ISimulationClock clock, CapabilityAuthor
     private readonly ISimulationClock _clock = clock ?? throw new ArgumentNullException(nameof(clock));
     private readonly CapabilityAuthorityOptions _options = options ?? new CapabilityAuthorityOptions();
     private readonly Dictionary<ulong, CapabilityGrant> _grants = [];
-    private readonly Dictionary<string, int> _fences = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (int Generation, int Grants)> _fences = new(StringComparer.Ordinal);
     private ulong _nextGrant;
 
     public int GrantCount => _grants.Count;
@@ -123,17 +123,11 @@ public sealed class CapabilityAuthority(ISimulationClock clock, CapabilityAuthor
         }
 
         var key = FenceKey(subject, target, category, serviceKey);
-        if (!_fences.TryGetValue(key, out var fence))
-        {
-            if (_fences.Count >= _options.MaxFenceKeys)
-                return new AuthorizationResult(AuthorizationStatus.Denied, CapabilityToken.None);
-            fence = 1;
-        }
-        else
-        {
-            fence = fence == int.MaxValue ? 1 : fence + 1;
-        }
-        _fences[key] = fence;
+        var previous = _fences.GetValueOrDefault(key);
+        if (previous.Grants == 0 && _fences.Count >= _options.MaxFenceKeys)
+            return new AuthorizationResult(AuthorizationStatus.Denied, CapabilityToken.None);
+        var fence = previous.Generation == int.MaxValue ? 1 : previous.Generation + 1;
+        _fences[key] = (fence, previous.Grants + 1);
 
         var grant = new CapabilityGrant(new GrantId(++_nextGrant), subject, target, category, serviceKey,
             checked(_clock.NowMilliseconds + lifetimeMilliseconds), fence, source, delegator);
@@ -144,8 +138,9 @@ public sealed class CapabilityAuthority(ISimulationClock clock, CapabilityAuthor
     /// <summary>Revokes exactly this grant. Any token still naming it fails its next recheck.</summary>
     public AuthorizationStatus Revoke(GrantId id)
     {
-        if (!_grants.Remove(id.Value, out var grant))
+        if (!_grants.TryGetValue(id.Value, out var grant))
             return AuthorizationStatus.UnknownGrant;
+        ForgetGrant(grant);
         Revoked?.Invoke(grant);
         return AuthorizationStatus.Revoked;
     }
@@ -154,11 +149,11 @@ public sealed class CapabilityAuthority(ISimulationClock clock, CapabilityAuthor
     public int RevokeAll(PrincipalId subject)
     {
         var revoked = 0;
-        foreach (var (id, grant) in _grants.ToArray())
+        foreach (var grant in _grants.Values.ToArray())
         {
             if (grant.Subject != subject)
                 continue;
-            _grants.Remove(id);
+            ForgetGrant(grant);
             revoked++;
             Revoked?.Invoke(grant);
         }
@@ -169,11 +164,11 @@ public sealed class CapabilityAuthority(ISimulationClock clock, CapabilityAuthor
     public int RevokeTarget(HostId target)
     {
         var revoked = 0;
-        foreach (var (id, grant) in _grants.ToArray())
+        foreach (var grant in _grants.Values.ToArray())
         {
             if (grant.Target != target)
                 continue;
-            _grants.Remove(id);
+            ForgetGrant(grant);
             revoked++;
             Revoked?.Invoke(grant);
         }
@@ -291,14 +286,25 @@ public sealed class CapabilityAuthority(ISimulationClock clock, CapabilityAuthor
     {
         var now = _clock.NowMilliseconds - graceMilliseconds;
         var removed = 0;
-        foreach (var (id, grant) in _grants.ToArray())
+        foreach (var grant in _grants.Values.ToArray())
         {
             if (grant.ExpiresAtMilliseconds > now)
                 continue;
-            _grants.Remove(id);
+            ForgetGrant(grant);
             removed++;
         }
         return removed;
+    }
+
+    private void ForgetGrant(CapabilityGrant grant)
+    {
+        _grants.Remove(grant.Id.Value);
+        var key = FenceKey(grant.Subject, grant.Target, grant.Category, grant.ServiceKey);
+        var fence = _fences[key];
+        if (fence.Grants == 1)
+            _fences.Remove(key);
+        else
+            _fences[key] = (fence.Generation, fence.Grants - 1);
     }
 
     private static CapabilityToken TokenOf(CapabilityGrant grant) =>

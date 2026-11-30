@@ -172,6 +172,19 @@ internal static class ProgramTests
             "an answer that never comes faults the program instead of holding its slot");
         Check(expired is null || expired.Fault == "unknown_outcome", "the fault names the unknown outcome");
 
+        var returned = programs.Start(actor, new ProgramDefinition("returned", deck.Id,
+            [ProgramStep.Invoke("remote.for.program", deck.Id), ProgramStep.Stop()]));
+        Tick();
+        Equal(ProgramState.WaitingForOperation, programs.Peek(returned.Process)!.State,
+            "the next remote action waits for its own operation");
+        var returnedOperation = runtime.Actions.Recent(1)[0].OperationId;
+        Equal(ActionStatus.Committed, runtime.Actions.Complete(returnedOperation, ActionStatus.Committed).Status,
+            "the authoritative report commits the awaited operation");
+        Tick();
+        var resumed = programs.Peek(returned.Process)!;
+        Equal(ProgramState.Completed, resumed.State, "the program resumes and runs its next instruction");
+        Equal("committed", resumed.LastOutcome!, "the program observes the committed result");
+
         // The run is observable: a program is a process with state, counters and its last action.
         var observed = programs.Start(actor, new ProgramDefinition("observed", deck.Id,
             [ProgramStep.Invoke("net.inspect", deck.Id)]));

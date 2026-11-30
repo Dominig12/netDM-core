@@ -52,9 +52,8 @@ public sealed class NetRunRuntime : IEffectTargets
         Knowledge = new KnowledgeStore(clock, new KnowledgeOptions(MaxPerObserver: _options.MaxKnowledgePerObserver));
         Actions = new ActionPipeline(clock, Hosts, Resources, Authority,
             new ActionPipelineOptions(MaxOperations: _options.MaxOperations));
-        // A revocation ordered before a commit blocks that commit; work already dispatched under the same
-        // right is closed here, so its late confirmation is never credited (SVC-003, AT-08).
-        Authority.Revoked += grant => Actions.CancelRevoked(grant.Subject, grant.Target, "revoked");
+        // Revocation releases work still preparing here. The transport guards authoritatively presented work.
+        Authority.Revoked += grant => Actions.CancelRevoked(grant.Id, "revoked");
         Actions.AttachEffects(Effects);
         Actions.AttachKnowledge(Knowledge);
         // Effects change the pools and the lives the runtime owns; without this seam they would only be recorded.
@@ -111,7 +110,7 @@ public sealed class NetRunRuntime : IEffectTargets
     public PrincipalId NewPrincipal() => new(NextSlot(ref _nextPrincipal, _options.MaxPrincipals));
 
     /// <summary>Allocates a persistent digital identity. A principal is its current controller.</summary>
-    public IdentityId NewIdentity() => new(NextSlot(ref _nextIdentity, _options.MaxPrincipals));
+    public IdentityId NewIdentity() => new(checked(++_nextIdentity));
 
     /// <summary>
     /// Registers a host and creates its resource pools in one step, so no reader ever sees a host without

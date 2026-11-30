@@ -92,9 +92,9 @@ public sealed class ScanAction : IGameAction
 
     public ActionExecution Commit(in ActionContext context, INetRunMutationScope scope)
     {
-        var origin = scope.World.Host(context.ExecutionHost);
+        var origin = scope.World.Host(context.OriginHost);
         var domain = origin?.Network?.Domain;
-        var visible = scope.World.VisibleHosts(context.Principal, MaxResults);
+        var visible = scope.World.VisibleHosts(context.Principal, MaxResults, context.OriginHost, 3);
         var found = new List<(ulong Id, ulong Generation, string Name, string Class, string Domain, bool Powered)>();
         foreach (var host in visible)
         {
@@ -107,7 +107,7 @@ public sealed class ScanAction : IGameAction
         // A scan is how knowledge begins: every host it reaches becomes observed by this principal.
         foreach (var host in found)
             scope.Remember(new HostId(host.Id), KnowledgeLevel.Observed, 80);
-        scope.Remember(context.ExecutionHost, KnowledgeLevel.Observed, 100);
+        scope.Remember(context.OriginHost, KnowledgeLevel.Observed, 100);
         var payload = JsonSerializer.Serialize(new
         {
             domain = domain ?? string.Empty,
@@ -156,13 +156,14 @@ public static class BuiltinActions
 /// <summary>Opens a door through its own handler. A door is physical, so the effect happens at the target.</summary>
 public sealed class DoorOpenAction() : RemoteDoorAction(open: true);
 
-/// <summary>Closes and bolts a door through its own handler.</summary>
+/// <summary>Closes a door through its own handler.</summary>
 public sealed class DoorCloseAction() : RemoteDoorAction(open: false);
 
 /// <summary>Shared implementation of the door commands; only the requested state differs.</summary>
 public abstract class RemoteDoorAction(bool open) : IRemoteGameAction
 {
     public const string ServiceType = "machine.door";
+    public const string Command = "netrun_control";
 
     public ActionDescriptor Descriptor { get; } = new(
         open ? "device.door.open" : "device.door.close", 1, ActionKind.Command, ActionCategory.Connectivity,
@@ -170,8 +171,7 @@ public abstract class RemoteDoorAction(bool open) : IRemoteGameAction
         RangeHops: 8, DisplayName: open ? "Открыть дверь" : "Закрыть дверь",
         Documentation: open
             ? "Открывает шлюз через его штатный обработчик. Требует права управления на хосте двери."
-            : "Закрывает и запирает шлюз через его штатный обработчик. Требует права управления на хосте двери.",
-        Parameters: [new ActionParameter("press", ParameterType.Text, false, "Идентификатор нажатия")],
+            : "Закрывает шлюз через его штатный обработчик. Требует права управления на хосте двери.",
         ServiceKey: RemoteDoorAction.ServiceType);
 
     public string ContentDigest => open ? "door|open" : "door|close";
@@ -199,13 +199,11 @@ public abstract class RemoteDoorAction(bool open) : IRemoteGameAction
             return RemoteDispatch.Rejected(ActionStatus.InvalidState, "no_door_service");
         var arguments = JsonSerializer.Serialize(new
         {
-            press = string.Create(CultureInfo.InvariantCulture, $"nr{context.OperationId.Value}"),
-            state = open ? "open" : "closed",
-            bolted = !open
+            state = open ? "open" : "closed"
         });
         // The transport names an operation with its own alphabet (letters, digits, dot, dash, underscore),
         // so the idempotency key is built in that alphabet rather than reusing the internal notation.
-        return scope.Send(RemoteDoorAction.ServiceType, instance, "set_state",
+        return scope.Send(RemoteDoorAction.ServiceType, instance, RemoteDoorAction.Command,
             string.Create(CultureInfo.InvariantCulture, $"nr-{context.OperationId.Value}"), arguments);
     }
 }

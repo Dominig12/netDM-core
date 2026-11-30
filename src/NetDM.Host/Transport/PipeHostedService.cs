@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net.Sockets;
 using System.Numerics;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.Channels;
@@ -38,6 +40,13 @@ public sealed class PipeHostedService(NetworkRuntime runtime, PriorityWorkSchedu
     /// </summary>
     private readonly TimeSpan _heartbeatFreshness =
         TimeSpan.FromSeconds(Math.Clamp(configuration.GetValue("NetDM:HeartbeatFreshnessSeconds", 30), 1, 600));
+    /// <summary>
+    /// The framed 1.0 development stand is an explicit opt-in. The environment often carries "1";
+    /// the binder's bool converter only accepts true/false, so the flag is parsed here once.
+    /// </summary>
+    private readonly bool _allowFramedLegacyProtocol =
+        configuration["NetDM:AllowFramedLegacyProtocol"] is { Length: > 0 } flag &&
+        (bool.TryParse(flag, out var parsed) ? parsed : flag == "1");
     private readonly SemaphoreSlim _gameOwner = new(1, 1);
     private volatile bool _ipcReady;
     private sealed record SyncState(string Phase, Guid? StreamId = null,
@@ -428,7 +437,7 @@ public sealed class PipeHostedService(NetworkRuntime runtime, PriorityWorkSchedu
                         "area_update_commit" when stagedProtocol => CommitAreaUpdate(request),
                         "world_delta" when stagedProtocol => ApplyWorldDelta(request),
                         "heartbeat" when stagedProtocol => Heartbeat(request),
-                        "publish" or "invoke" or "discover" when stagedProtocol => NetworkReady
+                        "publish" or "invoke" or "invoke_effect" or "discover" when stagedProtocol => NetworkReady
                             ? ServiceAdmission(request) : new PipeResponse(request.Id, false, "game_not_ready"),
                         "endpoint_attach" or "endpoint_detach" or "service_register" or "subscribe"
                             or "unsubscribe" or "delivery_poll" or "delivery_ack" or "delivery_status"
@@ -469,7 +478,13 @@ public sealed class PipeHostedService(NetworkRuntime runtime, PriorityWorkSchedu
         {
             if (fence.HasValue)
                 return new PipeResponse(request.Id, false, "already_negotiated");
-            if (request.ProtocolMajor != 1 || request.ProtocolMinor is < 0 or > 1)
+            // The application protocol version is checked before the owner, the round journal and the
+            // NETRUN round are touched. A missing minor is not "0": it never selects the development mode.
+            if (request.ProtocolMajor != IpcContract.ProtocolMajor || request.ProtocolMinor is not { } minor)
+                return new PipeResponse(request.Id, false, "unsupported_protocol");
+            var staged = minor == IpcContract.ProtocolMinor;
+            var development = minor == 0 && _allowFramedLegacyProtocol;
+            if (!staged && !development)
                 return new PipeResponse(request.Id, false, "unsupported_protocol");
             if (request.ServerId is not { Length: > 0 and <= 64 } server ||
                 string.IsNullOrWhiteSpace(server) || request.RoundEpoch is not { } round || round == Guid.Empty)
@@ -483,10 +498,12 @@ public sealed class PipeHostedService(NetworkRuntime runtime, PriorityWorkSchedu
             research.OpenRound(round);
             research.WaitForStorage(500);
             ownedStream = game.ResetSession().StreamId;
-            stagedProtocol = request.ProtocolMinor == 1;
-            _sync = new(stagedProtocol ? "awaiting_snapshot" : "development", ownedStream);
+            modules.OpenRound(round);
+            stagedProtocol = staged;
+            _sync = new(staged ? "awaiting_snapshot" : "development", ownedStream);
             return new PipeResponse(request.Id, true, StreamId: ownedStream,
-                Session: new Welcome(1, request.ProtocolMinor, server, round, fence.Value, IpcFrames.MaxBodyBytes),
+                Session: new Welcome(IpcContract.ProtocolMajor, minor, server, round, fence.Value,
+                    IpcFrames.MaxBodyBytes),
                 NextSequence: nextSequence);
         }
 
@@ -1103,9 +1120,19 @@ public sealed class PipeHostedService(NetworkRuntime runtime, PriorityWorkSchedu
                     messageId = published.MessageId, recipients = published.Recipients, deliveries = published.Deliveries
                 });
             case "invoke":
+                // Ordinary service commands keep the idempotency-key contract. Scoped D-034 effects use
+                // invoke_effect below so a retried page cannot turn an old effect into a new one.
                 var invoked = game.Invoke(endpoint, request.Instance ?? "", request.Command ?? "",
                     request.IdempotencyKey ?? "", request.Arguments ?? default, request.TimeoutTicks, trafficClass);
                 return Outcome(request, invoked.Status, invoked.Operation is null ? null : OperationDto(invoked.Operation));
+            case "invoke_effect":
+                if (request.Intent is not (> 0 and var effectIntent) ||
+                    !Guid.TryParse(request.StreamId, out var effectStream))
+                    return Outcome(request, ServiceStatus.InvalidRequest);
+                var affected = game.InvokeScoped(effectStream, endpoint, request.Instance ?? "", request.Command ?? "",
+                    effectIntent, request.IdempotencyKey ?? "", request.Arguments ?? default,
+                    request.TimeoutTicks, trafficClass);
+                return Outcome(request, affected.Status, affected.Operation is null ? null : OperationDto(affected.Operation));
             default:
                 var scan = game.Discover(endpoint, request.ServiceType ?? "", request.ScanKey ?? "", trafficClass);
                 return Outcome(request, scan.Status, new { probes = scan.Operations.Length, operations = scan.Operations });
@@ -1269,7 +1296,7 @@ public sealed class PipeHostedService(NetworkRuntime runtime, PriorityWorkSchedu
         int? TimeoutTicks = null, long PacketId = 0, string? StreamId = null,
         long AfterSequence = 0, int Limit = 128, bool? Enabled = null,
         int? Range = null, uint Channel = 1, uint RadioCost = 8,
-        int ProtocolMajor = 0, int ProtocolMinor = 0, string? ServerId = null,
+        int? ProtocolMajor = null, int? ProtocolMinor = null, string? ServerId = null,
         Guid? RoundEpoch = null, Guid? OwnerFence = null, long CommandSequence = 0,
         string? SnapshotId = null, int? ChunkCount = null, int? FactCount = null,
         int? ChunkIndex = null, string? FactsJson = null, string? Digest = null, long FactSequence = -1,
@@ -1282,7 +1309,7 @@ public sealed class PipeHostedService(NetworkRuntime runtime, PriorityWorkSchedu
         long OperationId = 0, string? ScanKey = null, ulong Area = 0, int? EndX = null, string? Role = null,
         string? Profile = null, string? UpdateId = null, int? AccessRange = null, string? Mount = null,
         bool? Anchored = null, long? SinceVersion = null, int? MaxNodes = null, bool? Powered = null,
-        bool? Operational = null, bool? ExecutionPowered = null);
+        bool? Operational = null, bool? ExecutionPowered = null, int? Intent = null);
 
     private sealed record DeliveryAck(long DeliveryId, bool Applied, string? Reason = null, JsonElement? Result = null);
 

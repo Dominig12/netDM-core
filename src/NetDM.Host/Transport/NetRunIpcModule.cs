@@ -1,4 +1,5 @@
 using System.Text.Json;
+using NetDM.Services;
 using NetRun.Core;
 using NetRun.Runtime;
 
@@ -14,7 +15,7 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
     public IReadOnlyCollection<string> Operations { get; } =
     [
         "netrun_principal", "netrun_host", "netrun_destroy", "netrun_lifecycle",
-        "netrun_grant", "netrun_revoke", "netrun_actions", "netrun_execute", "netrun_complete",
+        "netrun_grant", "netrun_revoke", "netrun_actions", "netrun_execute",
         "netrun_knowledge", "netrun_view", "netrun_panel", "netrun_program", "netrun_program_stop",
         "netrun_life", "netrun_presence", "netrun_agent", "netrun_state"
     ];
@@ -23,28 +24,43 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
     // is not the topology, and a host can be declared before its node is published.
     public bool RequiresNetworkReady => false;
 
-    public HostIpcResult Execute(string operation, JsonElement? payload) => operation switch
+    public void OpenRound(Guid round) => netrun.OpenRound(round);
+
+    public HostIpcResult Execute(string operation, JsonElement? payload)
     {
-        "netrun_principal" => Principal(payload),
-        "netrun_host" => Host(payload),
-        "netrun_destroy" => Destroy(payload),
-        "netrun_lifecycle" => Lifecycle(payload),
-        "netrun_grant" => Grant(payload),
-        "netrun_revoke" => Revoke(payload),
-        "netrun_actions" => Actions(payload),
-        "netrun_execute" => ExecuteAction(payload),
-        "netrun_complete" => CompleteAction(payload),
-        "netrun_knowledge" => KnowledgeProjection(payload),
-        "netrun_view" => ObservationProjection(payload),
-        "netrun_panel" => PanelProjection(payload),
-        "netrun_program" => ProgramImport(payload),
-        "netrun_program_stop" => ProgramStop(payload),
-        "netrun_life" => LifeOperation(payload),
-        "netrun_presence" => PresenceOperation(payload),
-        "netrun_agent" => AgentOperation(payload),
-        "netrun_state" => State(payload),
-        _ => new HostIpcResult(false, "unknown_operation", null)
-    };
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        try
+        {
+            var result = operation switch
+            {
+                "netrun_principal" => Principal(payload),
+                "netrun_host" => Host(payload),
+                "netrun_destroy" => Destroy(payload),
+                "netrun_lifecycle" => Lifecycle(payload),
+                "netrun_grant" => Grant(payload),
+                "netrun_revoke" => Revoke(payload),
+                "netrun_actions" => Actions(payload),
+                "netrun_execute" => ExecuteAction(payload),
+                "netrun_knowledge" => KnowledgeProjection(payload),
+                "netrun_view" => ObservationProjection(payload),
+                "netrun_panel" => PanelProjection(payload),
+                "netrun_program" => ProgramImport(payload),
+                "netrun_program_stop" => ProgramStop(payload),
+                "netrun_life" => LifeOperation(payload),
+                "netrun_presence" => PresenceOperation(payload),
+                "netrun_agent" => AgentOperation(payload),
+                "netrun_state" => State(payload),
+                _ => new HostIpcResult(false, "unknown_operation", null)
+            };
+            netrun.RecordIpc(result.Ok, NetRunMetrics.ElapsedMicros(started));
+            return result;
+        }
+        catch
+        {
+            netrun.RecordIpc(false, NetRunMetrics.ElapsedMicros(started));
+            throw;
+        }
+    }
 
     private HostIpcResult Principal(JsonElement? payload)
     {
@@ -116,7 +132,15 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
         }
 
         var definition = new HostDefinition(name, hostClass, network, compute, memory, storage, security, services);
-        var result = netrun.RegisterHost(definition);
+        HostResult result;
+        if (body.TryGetProperty("provider", out _))
+        {
+            if (!TryEndpoint(body, out var provider, "provider", "providerGeneration"))
+                return new HostIpcResult(false, "invalid_provider", null);
+            result = netrun.RegisterDevice(definition, provider);
+        }
+        else
+            result = netrun.RegisterHost(definition);
         return result.Host is { } host
             ? new HostIpcResult(result.Succeeded, result.Succeeded ? null : StatusCode(result.Status),
                 new { status = StatusCode(result.Status), host = host.Id.Value, generation = host.Generation.Value })
@@ -205,31 +229,33 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
         if (payload is not { ValueKind: JsonValueKind.Object } body)
             return new HostIpcResult(false, "invalid_request", null);
         if (Text(body, "principal") is not { Length: > 0 } principalName ||
-            Text(body, "action") is not { Length: > 0 and <= 96 } actionId ||
-            Text(body, "key") is not { Length: > 0 and <= 96 } key)
+            Text(body, "action") is not { Length: > 0 and <= 96 } actionId)
             return new HostIpcResult(false, "invalid_request", null);
-        if (Integer(body, "execution") is not { } execution || Integer(body, "target") is not { } target)
-            return new HostIpcResult(false, "invalid_request", null);
-        // A remote action travels as the endpoint that speaks for the principal. Binding is optional so a
-        // local query still works for an operator that has not spoken on the network yet.
-        if (Text(body, "endpoint") is { Length: > 0 and <= 64 } endpointId)
+        var target = Integer(body, "target") ?? 0;
+        if (Flag(body, "operator") == true)
         {
-            if (Integer(body, "generation") is not { } generationValue || generationValue <= 0)
+            if (!TryEndpoint(body, out var endpoint) || Integer(body, "session") is not (> 0 and int session) ||
+                Integer(body, "intent") is not (> 0 and int intent) || target < 0 ||
+                (actionId != "net.scan" && target == 0))
                 return new HostIpcResult(false, "invalid_request", null);
-            var subject = netrun.Principal(principalName);
-            if (subject.IsNone)
-                return new HostIpcResult(false, "limit_exceeded", null);
-            var bound = netrun.BindEndpoint(subject, new NetDM.Services.EndpointKey(endpointId, (ulong)generationValue));
-            if (bound != NetDM.Services.ServiceStatus.Ok)
-                return new HostIpcResult(false, bound.ToString().ToLowerInvariant(), null);
+            var operatorOutcome = netrun.ExecuteOperator(principalName, endpoint, session, actionId, new HostId((ulong)target),
+                Flag(body, "doorAccess") == true, intent);
+            return ActionReply(operatorOutcome);
         }
+        if (Text(body, "key") is not { Length: > 0 and <= 96 } key ||
+            Integer(body, "execution") is not { } execution || execution <= 0 || target <= 0)
+            return new HostIpcResult(false, "invalid_request", null);
         // A presence acts under its life: the controlling generation travels with the request and is fenced.
         var identity = Integer(body, "identity") is { } identityValue && identityValue > 0
             ? new NetRun.Core.IdentityId((ulong)identityValue) : NetRun.Core.IdentityId.None;
         var control = (ulong)Clamp(Integer(body, "control"), 0, int.MaxValue, 0);
         var outcome = netrun.Execute(principalName, actionId, new HostId((ulong)execution), new HostId((ulong)target),
             key, identity, control);
-        return new HostIpcResult(true, null, new
+        return ActionReply(outcome);
+    }
+
+    private static HostIpcResult ActionReply(ActionOutcome outcome) =>
+        new(true, null, new
         {
             status = StatusCode(outcome.Status),
             operation = outcome.OperationId.Value,
@@ -237,47 +263,16 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
             reason = outcome.Reason,
             result = outcome.Result
         });
-    }
 
-    private HostIpcResult CompleteAction(JsonElement? payload)
+    private static bool TryEndpoint(JsonElement body, out EndpointKey endpoint,
+        string idField = "endpoint", string generationField = "generation")
     {
-        if (payload is not { ValueKind: JsonValueKind.Object } body)
-            return new HostIpcResult(false, "invalid_request", null);
-        if (Integer(body, "operation") is not { } operation || operation <= 0)
-            return new HostIpcResult(false, "invalid_request", null);
-        if (!TryActionStatus(Text(body, "status"), out var status))
-            return new HostIpcResult(false, "invalid_status", null);
-        var outcome = netrun.Complete(new OperationId((ulong)operation), status, Text(body, "reason"),
-            Text(body, "result"));
-        return new HostIpcResult(true, null, new
-        {
-            status = StatusCode(outcome.Status),
-            operation = outcome.OperationId.Value,
-            reason = outcome.Reason,
-            result = outcome.Result
-        });
-    }
-
-    private static bool TryActionStatus(string? name, out ActionStatus status)
-    {
-        switch (name?.ToLowerInvariant())
-        {
-            case "committed" or "applied" or "ok":
-                status = ActionStatus.Committed;
-                return true;
-            case "cancelled" or "cancelled_by_target":
-                status = ActionStatus.Cancelled;
-                return true;
-            case "failed" or "rejected" or "rejected_by_world":
-                status = ActionStatus.Rejected;
-                return true;
-            case "unknown" or "unknown_outcome":
-                status = ActionStatus.UnknownOutcome;
-                return true;
-            default:
-                status = ActionStatus.Rejected;
-                return false;
-        }
+        endpoint = default;
+        if (Text(body, idField) is not { Length: > 0 and <= 64 } id ||
+            Integer(body, generationField) is not { } generation || generation <= 0)
+            return false;
+        endpoint = new EndpointKey(id, (ulong)generation);
+        return true;
     }
 
     /// <summary>
@@ -326,7 +321,9 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
         var hosts = Clamp(Integer(body, "hosts"), 1, 8_192, 1_024);
         var actions = Clamp(Integer(body, "actions"), 1, 4_096, 512);
         var operations = Clamp(Integer(body, "operations"), 0, 512, 64);
-        return new HostIpcResult(true, null, netrun.Panel(name, hosts, actions, operations));
+        var actor = TryEndpoint(body, out var endpoint) ? endpoint : (EndpointKey?)null;
+        var session = Flag(body, "operator") == true ? Integer(body, "session") ?? 0 : (int?)null;
+        return new HostIpcResult(true, null, netrun.Panel(name, hosts, actions, operations, actor, session));
     }
 
     /// <summary>Imports program text and starts it as the caller's principal on its own host.</summary>
@@ -334,6 +331,21 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
     {
         if (payload is not { ValueKind: JsonValueKind.Object } body)
             return new HostIpcResult(false, "invalid_request", null);
+        if (body.TryGetProperty("preset", out _))
+        {
+            if (Text(body, "principal") is not { Length: > 0 } operatorName ||
+                Text(body, "preset") is not { } preset || !TryEndpoint(body, out var endpoint) ||
+                Integer(body, "session") is not (> 0 and int session) ||
+                Integer(body, "target") is not (> 0 and int target) ||
+                Integer(body, "intent") is not (> 0 and int intent))
+                return new HostIpcResult(false, "invalid_request", null);
+            var program = netrun.StartDoorPreset(operatorName, endpoint, session, preset, new HostId((ulong)target),
+                Flag(body, "doorAccess") == true, intent);
+            var accepted = program.Status is ProgramStatus.Ok or ProgramStatus.Duplicate;
+            return new HostIpcResult(accepted,
+                accepted ? null : StatusCode(program.Status),
+                new { status = StatusCode(program.Status), process = program.Process.Value, reason = program.Reason });
+        }
         if (Text(body, "principal") is not { Length: > 0 } name ||
             Text(body, "source") is not { Length: > 0 } source ||
             Integer(body, "execution") is not { } execution || execution <= 0)
@@ -376,10 +388,20 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
     {
         if (payload is not { ValueKind: JsonValueKind.Object } body)
             return new HostIpcResult(false, "invalid_request", null);
+        var action = Text(body, "action") ?? "";
+        if (Text(body, "principal") is { Length: > 0 } name && TryEndpoint(body, out var endpoint))
+        {
+            if (Integer(body, "session") is not (> 0 and int sequence))
+                return new HostIpcResult(false, "invalid_operator_session", null);
+            var deck = new HostId((ulong)Math.Max(0, Integer(body, "host") ?? 0));
+            var target = new HostId((ulong)Math.Max(0, Integer(body, "destination") ?? 0));
+            var operatorResult = netrun.OperatorPresence(name, endpoint, sequence, action, deck, target);
+            return PresenceReply(operatorResult, operatorResult.Presence?.Identity ?? IdentityId.None,
+                operatorResult.Presence);
+        }
         if (Integer(body, "identity") is not { } identityValue || identityValue <= 0)
             return new HostIpcResult(false, "invalid_request", null);
         var identity = new NetRun.Core.IdentityId((ulong)identityValue);
-        var action = Text(body, "action") ?? "";
         var result = action switch
         {
             "enter" when Integer(body, "host") is { } host && host > 0 =>
@@ -392,7 +414,11 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
         };
         if (result is not { } presence)
             return new HostIpcResult(false, "invalid_request", null);
-        var snapshot = presence.Presence ?? netrun.PresenceOf(identity);
+        return PresenceReply(presence, identity, presence.Presence ?? netrun.PresenceOf(identity));
+    }
+
+    private static HostIpcResult PresenceReply(PresenceResult presence, IdentityId identity, PresenceSnapshot? snapshot)
+    {
         return new HostIpcResult(presence.Succeeded, presence.Succeeded ? null : StatusCode(presence.Status),
             new
             {

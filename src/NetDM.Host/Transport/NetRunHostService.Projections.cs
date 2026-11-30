@@ -67,11 +67,24 @@ internal sealed partial class NetRunHostService
     /// its own recent operations. Filtering happens before serialization, so a hidden host never reaches
     /// the client even if the client would not draw it (UI-003, §15.3).
     /// </summary>
-    public object Panel(string principalName, int hostLimit, int actionLimit, int operationLimit)
+    public object Panel(string principalName, int hostLimit, int actionLimit, int operationLimit,
+        NetDM.Services.EndpointKey? endpoint = null, int? operatorSession = null)
     {
         lock (_gate)
         {
             var principal = _principals.TryGetValue(principalName, out var known) ? known : PrincipalId.None;
+            if (operatorSession.HasValue)
+            {
+                RefreshOperatorSessions();
+                if (_operatorSessions.TryGetValue(principal.Value, out var actor) && actor.Endpoint == endpoint &&
+                    actor.Sequence == operatorSession.Value)
+                    RenewOperator(actor);
+                else
+                {
+                    principal = PrincipalId.None;
+                    operatorSession = 0;
+                }
+            }
             // Real packet receipts of the transport, aged on the transport's own quantum. The projector
             // filters them to the nodes this observer may see before they reach the client (UI-003).
             var nowTick = _game.CurrentTick;
@@ -81,7 +94,7 @@ internal sealed partial class NetRunHostService
                     Math.Max(0, (nowTick - receipt.CompletedTick) * 100)))
                 .ToArray();
             return _projector.Panel(_runtime, _programs, principal, TickCount, hostLimit, actionLimit,
-                operationLimit, _game.Snapshot.Physical, packets);
+                operationLimit, _game.Snapshot.Physical, packets, operatorSession);
         }
     }
 }

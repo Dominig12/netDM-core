@@ -103,22 +103,14 @@ public sealed class ResourceLedger(ISimulationClock clock, ResourceLedgerOptions
     private readonly ResourceLedgerOptions _options = options ?? new ResourceLedgerOptions();
     private readonly Dictionary<ulong, Account> _accounts = [];
     private readonly Dictionary<ulong, ReservationSnapshot> _reservations = [];
+    private readonly Dictionary<ulong, ReservationSnapshot> _finished = [];
+    private readonly Queue<ulong> _finishedOrder = new();
     private ulong _nextReservation;
 
     public int AccountCount => _accounts.Count;
 
     /// <summary>How many leases are held right now. Used by diagnostics and by the tick report.</summary>
-    public int ActiveCount
-    {
-        get
-        {
-            var count = 0;
-            foreach (var reservation in _reservations.Values)
-                if (reservation.IsActive)
-                    count++;
-            return count;
-        }
-    }
+    public int ActiveCount => _reservations.Count;
 
     /// <summary>Creates the pools of a host from its components. A host without a component has no pool of that kind.</summary>
     public ReservationStatus Attach(HostId host, ComputeComponent? compute, MemoryComponent? memory,
@@ -139,11 +131,11 @@ public sealed class ResourceLedger(ISimulationClock clock, ResourceLedgerOptions
         if (!_accounts.Remove(host.Value))
             return 0;
         var revoked = 0;
-        foreach (var (id, reservation) in _reservations.ToArray())
+        foreach (var reservation in _reservations.Values.ToArray())
         {
             if (reservation.Provider != host || !reservation.IsActive)
                 continue;
-            _reservations[id] = reservation with { State = ReservationState.Revoked, ExpiresAtMilliseconds = 0 };
+            Finish(reservation with { ExpiresAtMilliseconds = 0 }, ReservationState.Revoked);
             revoked++;
         }
         return revoked;
@@ -244,12 +236,12 @@ public sealed class ResourceLedger(ISimulationClock clock, ResourceLedgerOptions
     /// <summary>Spends a held reservation for a committed action. The capacity does not come back.</summary>
     public ReservationStatus Consume(ReservationId id)
     {
-        if (!_reservations.TryGetValue(id.Value, out var reservation))
+        if (Get(id) is not { } reservation)
             return ReservationStatus.UnknownReservation;
-        return reservation.Kind == ResourceKind.Compute ? ConsumeCompute(id, reservation) : ConsumeCapacity(id, reservation);
+        return reservation.Kind == ResourceKind.Compute ? ConsumeCompute(reservation) : ConsumeCapacity(reservation);
     }
 
-    private ReservationStatus ConsumeCapacity(ReservationId id, ReservationSnapshot reservation)
+    private ReservationStatus ConsumeCapacity(ReservationSnapshot reservation)
     {
         if (!reservation.IsActive)
             return ReservationStatus.Duplicate;
@@ -267,18 +259,18 @@ public sealed class ResourceLedger(ISimulationClock clock, ResourceLedgerOptions
                 account.HeldBandwidth -= (int)reservation.Amount;
                 break;
         }
-        _reservations[id.Value] = reservation with { State = ReservationState.Consumed };
+        Finish(reservation, ReservationState.Consumed);
         return ReservationStatus.Ok;
     }
 
-    private ReservationStatus ConsumeCompute(ReservationId id, ReservationSnapshot reservation)
+    private ReservationStatus ConsumeCompute(ReservationSnapshot reservation)
     {
         if (!reservation.IsActive)
             return ReservationStatus.Duplicate;
         if (!_accounts.TryGetValue(reservation.Provider.Value, out var account))
             return ReservationStatus.UnknownHost;
         account.HeldComputeMilliCu -= reservation.Amount * 1000L;
-        _reservations[id.Value] = reservation with { State = ReservationState.Consumed };
+        Finish(reservation, ReservationState.Consumed);
         return ReservationStatus.Ok;
     }
 
@@ -288,7 +280,7 @@ public sealed class ResourceLedger(ISimulationClock clock, ResourceLedgerOptions
     /// </summary>
     public ReservationStatus Release(ReservationId id, PrincipalId owner)
     {
-        if (!_reservations.TryGetValue(id.Value, out var reservation))
+        if (Get(id) is not { } reservation)
             return ReservationStatus.UnknownReservation;
         if (reservation.Owner != owner)
             return ReservationStatus.StalePrincipal;
@@ -322,8 +314,20 @@ public sealed class ResourceLedger(ISimulationClock clock, ResourceLedgerOptions
                     break;
             }
         }
-        _reservations[reservation.Id.Value] = reservation with { State = state };
+        Finish(reservation, state);
         return ReservationStatus.Ok;
+    }
+
+    private void Finish(ReservationSnapshot reservation, ReservationState state)
+    {
+        var id = reservation.Id.Value;
+        _reservations.Remove(id);
+        if (_options.MaxFinishedReservations <= 0)
+            return;
+        if (_finished.Count >= _options.MaxFinishedReservations)
+            _finished.Remove(_finishedOrder.Dequeue());
+        _finished.Add(id, reservation with { State = state });
+        _finishedOrder.Enqueue(id);
     }
 
     /// <summary>Extends a lease. A lease that was already expired comes back as a new reservation instead.</summary>
@@ -331,7 +335,7 @@ public sealed class ResourceLedger(ISimulationClock clock, ResourceLedgerOptions
     {
         if (lifetimeMilliseconds <= 0 || lifetimeMilliseconds > _options.MaxLeaseMilliseconds)
             return ReservationStatus.InvalidRequest;
-        if (!_reservations.TryGetValue(id.Value, out var reservation))
+        if (Get(id) is not { } reservation)
             return ReservationStatus.UnknownReservation;
         if (reservation.Owner != owner)
             return ReservationStatus.StalePrincipal;
@@ -354,13 +358,13 @@ public sealed class ResourceLedger(ISimulationClock clock, ResourceLedgerOptions
     }
 
     public ReservationSnapshot? Get(ReservationId id) =>
-        _reservations.TryGetValue(id.Value, out var reservation) ? reservation : null;
+        _reservations.TryGetValue(id.Value, out var reservation) ? reservation : _finished.GetValueOrDefault(id.Value);
 
     /// <summary>Every reservation made against one provider. Used by cleanup paths, not on a hot path.</summary>
     public ReservationSnapshot[] Provider(HostId host)
     {
         var found = new List<ReservationSnapshot>();
-        foreach (var reservation in _reservations.Values)
+        foreach (var reservation in _reservations.Values.Concat(_finished.Values))
             if (reservation.Provider == host)
                 found.Add(reservation);
         return found.ToArray();
@@ -418,4 +422,5 @@ public sealed class ResourceLedger(ISimulationClock clock, ResourceLedgerOptions
     }
 }
 
-public sealed record ResourceLedgerOptions(int MaxReservations = 32_768, long MaxLeaseMilliseconds = 600_000);
+public sealed record ResourceLedgerOptions(int MaxReservations = 32_768, long MaxLeaseMilliseconds = 600_000,
+    int MaxFinishedReservations = 4_096);

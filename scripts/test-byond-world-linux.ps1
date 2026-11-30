@@ -12,7 +12,8 @@ $volume = "netdm-world-$suffix"
 $hostName = "netdm-world-host-$suffix"
 $gameName = "netdm-world-game-$suffix"
 Copy-Item -LiteralPath (Join-Path $root 'tests/byond-world/smoke.dme'),
-    (Join-Path $root 'tests/byond-world/smoke.dm'), (Join-Path $root 'dm/netdm_bridge.dm'),
+    (Join-Path $root 'tests/byond-world/smoke.dm'), (Join-Path $root 'dm/netdm_ipc_version.g.dm'),
+    (Join-Path $root 'dm/netdm_bridge.dm'),
     (Join-Path $root 'dm/netdm_bridge_ops.g.dm'),
     (Join-Path $root 'dm/netdm_services.dm') -Destination $work
 Set-Content -LiteralPath (Join-Path $work 'bridge-path.dm') -Value '#define NETDM_DLL "./netdm_byond.so"', '#define NETDM_CRASH_SMOKE'

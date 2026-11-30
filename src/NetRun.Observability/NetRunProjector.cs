@@ -70,7 +70,8 @@ public sealed class NetRunProjector
                 resources?.BufferCu ?? 0,
                 runtime.Effects.On(host.Id, 8).Length,
                 identified,
-                runtime.Alerts.Level(host.Id).ToString()));
+                runtime.Alerts.Level(host.Id).ToString(),
+                host.Services?.Instances.Keys.ToArray() ?? []));
         }
         return views.ToArray();
     }
@@ -82,21 +83,16 @@ public sealed class NetRunProjector
     /// </summary>
     public object Panel(NetRunRuntime runtime, ProgramScheduler programs, PrincipalId principal, long ticks,
         int hostLimit, int actionLimit, int operationLimit, TopologySnapshot physical,
-        IReadOnlyList<TrafficPacketView> packets)
+        IReadOnlyList<TrafficPacketView> packets, long? operatorSession = null)
     {
         ArgumentNullException.ThrowIfNull(runtime);
         ArgumentNullException.ThrowIfNull(programs);
         ArgumentNullException.ThrowIfNull(physical);
         ArgumentNullException.ThrowIfNull(packets);
         var views = View(runtime, principal, hostLimit);
-        // Only this observer's own history: another runner's operations, programs and lives are its own
-        // business (G-006). Recent() is bounded, so filtering after it cannot return somebody else's result.
         var operations = principal.IsNone
             ? []
-            : runtime.Actions.Recent(operationLimit * 4)
-                .Where(operation => runtime.Actions.OwnerOf(operation.OperationId) == principal)
-                .Take(operationLimit)
-                .ToArray();
+            : runtime.Actions.Recent(operationLimit, principal, operatorSession);
         var records = principal.IsNone ? [] : runtime.Knowledge.Known(principal, hostLimit);
         var stale = 0;
         foreach (var record in records)
@@ -107,6 +103,7 @@ public sealed class NetRunProjector
             now = runtime.NowMilliseconds,
             ticks,
             principal = principal.Value,
+            operatorSession,
             // The physical network under the digital overlay: the same map the netDM window draws, limited to
             // the nodes of hosts this observer actually knows, with their real world coordinates and the
             // physical links between them. NETRUN is an overlay over NETDM, not a second schematic world.
@@ -143,7 +140,7 @@ public sealed class NetRunProjector
             // when each one ended. NETDM decides the route; this is the request, not a packet trace.
             traffic = principal.IsNone
                 ? []
-                : runtime.Actions.RecentTraces(principal, operationLimit).Select(trace => new
+                : runtime.Actions.RecentTraces(principal, operationLimit, operatorSession).Select(trace => new
                 {
                     operation = trace.OperationId.Value,
                     kind = trace.Kind.ToString().ToLowerInvariant(),
@@ -296,8 +293,8 @@ public sealed class NetRunProjector
                 continue;
             result.Add(new
             {
-                from = packet.From,
-                to = packet.To,
+                from = packet.From.Value,
+                to = packet.To.Value,
                 bytes = packet.Bytes,
                 status = packet.Status,
                 ageMs = packet.AgeMilliseconds
@@ -405,7 +402,8 @@ public sealed record ObservationView(
     ulong Host, string Name, ulong Node, string HostClass, string Level, int Confidence, long AgeMs, bool Stale,
     bool Available, double BufferCu, int Effects, bool Identified,
     // The host's own alert level (§9.3), so a known host shows whether it is on guard.
-    string Alert);
+    string Alert,
+    string[] Services);
 
 public sealed record HostStateView(
     ulong Host, ulong Generation, string Name, string HostClass, bool Powered, bool Operational,

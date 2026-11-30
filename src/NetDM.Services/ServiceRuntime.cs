@@ -9,6 +9,35 @@ namespace NetDM.Services;
 /// <summary>Identity verified on every request: a reused ID with a new generation is a new receiver.</summary>
 public readonly record struct EndpointKey(string Id, ulong Generation);
 
+/// <summary>A host-authorized command carries the authenticated actor and its two routed nodes.</summary>
+public sealed class TrustedCommandPermit(string actor, NodeId source, NodeId target, long expiresAtTick,
+    long operatorSession = 0)
+{
+    private const int Active = 0;
+    private const int Presented = 1;
+    private const int Revoked = 2;
+    private int _state;
+
+    public string Actor { get; } = actor;
+    public long OperatorSession { get; } = operatorSession;
+    public NodeId Source { get; } = source;
+    public NodeId Target { get; } = target;
+
+    /// <summary>Revocation wins over a presentation that has not crossed the atomic boundary yet.</summary>
+    public void Revoke() => Interlocked.Exchange(ref _state, Revoked);
+
+    internal bool CanPresent(long now, bool dispatched = false) =>
+        now < expiresAtTick && Volatile.Read(ref _state) == (dispatched ? Presented : Active);
+
+    /// <summary>
+    /// Orders the first issue against revocation. A retry of the same delivery reads the presented state,
+    /// so a lost page can be recovered while the permit remains valid.
+    /// </summary>
+    internal bool TryPresent(long now, bool dispatched) => dispatched
+        ? CanPresent(now, dispatched: true)
+        : now < expiresAtTick && Interlocked.CompareExchange(ref _state, Presented, Active) == Active;
+}
+
 public enum ServiceStatus : byte
 {
     Ok, Duplicate, InvalidRequest, UnknownNode, UnknownEndpoint, StaleGeneration, UnknownService,
@@ -61,7 +90,9 @@ public sealed record ServiceRuntimeOptions(
     long ScanRetentionTicks = 300,
     int MaxDiscoverFanout = 16, int MaxResultAttempts = 3, int ResultTimeoutTicks = 300,
     int MaxSubmissionAttempts = 8,
-    IReadOnlyList<string>? HostProvidedTypes = null, int MaxHostCommands = 256);
+    IReadOnlyList<string>? HostProvidedTypes = null, int MaxHostCommands = 256,
+    int TerminalOperationRetentionTicks = 600, int MaxRetiredOperationKeys = 16_384,
+    int EffectIntentWindow = 64, int MaxEffectScopes = 4_096);
 
 /// <summary>
 /// A command that reached the node of a provider whose service the Host runs on its behalf, such as
@@ -117,7 +148,7 @@ public sealed record InboxItem(long Sequence, long DeliveryId, string Kind, long
     string Recipient, ulong RecipientGeneration, string? SubscriptionKey, string Instance, string? ServiceType,
     string? Command, string Producer, ulong ProducerGeneration, long ProducerSequence, string Schema, int Major,
     int Minor, string? Projection, string? Outcome, string? Reason, JsonElement? Payload, long CreatedTick,
-    long DeadlineTick);
+    long DeadlineTick, string? Actor = null, long? OperatorSession = null);
 
 public sealed record InboxPage(long NextSequence, int Pending, InboxItem[] Items);
 
@@ -126,7 +157,8 @@ public sealed record DeliveryView(long DeliveryId, long MessageId, DeliveryState
 
 public sealed record ServiceRuntimeCounters(int Endpoints, int Services, int Subscriptions,
     int ActiveDeliveries, int InboxEntries, long InboxBytes, long Published, long DeliveriesCreated,
-    long Applied, long RejectedByWorld, long Failed, int Operations, int PendingSubmissions);
+    long Applied, long RejectedByWorld, long Failed, int Operations, int PendingSubmissions,
+    int RetiredOperationKeys = 0, long ReclaimedOperations = 0);
 
 /// <summary>
 /// Service directory, subscriptions, commands and delivery lifecycle for one game
@@ -148,6 +180,7 @@ public sealed class ServiceRuntime
         public string Domain = domain;
         public int ActiveOperations;
         public int PendingCommands;
+        public EffectScopeState? EffectScope;
         /// <summary>The endpoint's latest operations, oldest first, at most <see cref="RecentOperationsPerEndpoint"/>.</summary>
         public readonly Queue<long> Recent = new();
         /// <summary>Counts this endpoint's operations created and outcomes recorded.</summary>
@@ -181,6 +214,15 @@ public sealed class ServiceRuntime
         public int Pending;
     }
 
+    private readonly record struct EffectFingerprint(string Instance, string ServiceType, string Command,
+        string BusinessKey, string ArgumentsDigest);
+    private sealed record EffectReceipt(long Sequence, EffectFingerprint Fingerprint, long OperationId);
+
+    private sealed class EffectScopeState(int windowSize)
+    {
+        public long LastSequence;
+        public readonly EffectReceipt?[] Window = new EffectReceipt?[windowSize];
+    }
     private readonly record struct InvocationOrigin(EndpointKey Provider, string Instance, NodeId Node);
 
     private sealed class OperationRecord
@@ -189,6 +231,7 @@ public sealed class ServiceRuntime
         public string Instance = "", ServiceType = "", Digest = "", IdempotencyKey = "";
         public EndpointKey Initiator, Provider;
         public InvocationOrigin? Origin;
+        public TrustedCommandPermit? Permit;
         public CommandDefinition Definition = null!;
         public byte[]? Result;
         public CommandOutcome Outcome;
@@ -197,6 +240,9 @@ public sealed class ServiceRuntime
         public int ResultAttempts;
         public PacketTrafficClass TrafficClass;
         public bool CountsTowardsInitiator;
+        public bool TerminalQueued;
+        public bool DiscoveryMemoHeld;
+        public bool TrustedObserverAttached;
     }
 
     private sealed class DeliveryRecord
@@ -235,6 +281,10 @@ public sealed class ServiceRuntime
     private readonly Dictionary<long, OperationRecord> _operations = new();
     private readonly Dictionary<(string Instance, string Key), long> _operationKeys = new();
     private readonly Queue<(long Id, long Expires)> _transientOperations = new();
+    private readonly Queue<(long Id, long Expires)> _terminalOperations = new();
+    private readonly HashSet<(string Instance, string Key)> _retiredOperationKeys = [];
+    private int _effectScopeCount;
+    private long _reclaimedOperations;
     private readonly Dictionary<(EndpointKey Requester, string Scan), (string ServiceType, long[] Operations, long ExpiresAt)> _scans = new();
     private readonly Queue<long> _history = new();
     private readonly SortedDictionary<long, DeliveryRecord> _inbox = new();
@@ -263,6 +313,10 @@ public sealed class ServiceRuntime
         _schemas = schemas ?? throw new ArgumentNullException(nameof(schemas));
         _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _options = options ?? new ServiceRuntimeOptions();
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.TerminalOperationRetentionTicks);
+        ArgumentOutOfRangeException.ThrowIfNegative(_options.MaxRetiredOperationKeys);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(_options.EffectIntentWindow);
+        ArgumentOutOfRangeException.ThrowIfNegative(_options.MaxEffectScopes);
         foreach (var type in _options.HostProvidedTypes ?? [])
             if (ServiceNames.IsValid(type))
                 _hostTypes.Add(type);
@@ -495,6 +549,12 @@ public sealed class ServiceRuntime
     {
         lock (_gate)
             return Require(key, out _) == ServiceStatus.Ok;
+    }
+
+    public NodeId? AttachedNode(EndpointKey key)
+    {
+        lock (_gate)
+            return Require(key, out var endpoint) == ServiceStatus.Ok ? endpoint!.Node : null;
     }
 
     /// <summary>The provider of a service the requester may discover, or null: hidden and missing look the same.</summary>
@@ -842,6 +902,10 @@ public sealed class ServiceRuntime
         JsonElement arguments, int? timeoutTicks, PacketTrafficClass trafficClass) =>
         Invoke(initiator, instance, command, idempotencyKey, arguments, timeoutTicks, trafficClass, null);
 
+    public InvokeResult InvokeTrusted(EndpointKey initiator, string instance, string command, string idempotencyKey,
+        JsonElement arguments, TrustedCommandPermit permit) =>
+        Invoke(initiator, instance, command, idempotencyKey, arguments, null, PacketTrafficClass.Interactive, null, permit);
+
     /// <summary>
     /// Sends from a shell that the Host has selected for a resident operator. The initiator still owns the
     /// operation, supplies its authorization and receives the result on its own endpoint. The origin is
@@ -852,8 +916,22 @@ public sealed class ServiceRuntime
         Invoke(initiator, instance, command, idempotencyKey, arguments, timeoutTicks, trafficClass,
             new InvocationOrigin(originProvider, originInstance, originNode));
 
+    /// <summary>
+    /// Admits a monotonic effect intent for this endpoint generation within the owning runtime.
+    /// The business key is passed to the provider. The intent number and validated fields identify a retry.
+    /// </summary>
+    public InvokeResult InvokeScoped(EndpointKey initiator, string instance, string command, long sequence,
+        string idempotencyKey, JsonElement arguments, int? timeoutTicks, PacketTrafficClass trafficClass)
+    {
+        if (sequence <= 0)
+            return new InvokeResult(ServiceStatus.InvalidRequest, null);
+        return Invoke(initiator, instance, command, idempotencyKey, arguments, timeoutTicks, trafficClass,
+            origin: null, effectSequence: sequence);
+    }
+
     private InvokeResult Invoke(EndpointKey initiator, string instance, string command, string idempotencyKey,
-        JsonElement arguments, int? timeoutTicks, PacketTrafficClass trafficClass, InvocationOrigin? origin)
+        JsonElement arguments, int? timeoutTicks, PacketTrafficClass trafficClass, InvocationOrigin? origin,
+        TrustedCommandPermit? permit = null, long? effectSequence = null)
     {
         var timeout = timeoutTicks ?? _options.DefaultTimeoutTicks;
         if (!ServiceNames.IsValid(instance) || !ServiceNames.IsValid(command) || !ServiceNames.IsValid(idempotencyKey) ||
@@ -873,30 +951,77 @@ public sealed class ServiceRuntime
             var definition = _schemas.FindCommand(service!.ServiceType, command);
             if (definition is null)
                 return new InvokeResult(ServiceStatus.UnknownCommand, null);
+            if (definition.TrustedOnly != (permit is not null) ||
+                (permit is not null && (!permit.CanPresent(_clock()) || !ServiceNames.IsValid(permit.Actor))))
+                return new InvokeResult(ServiceStatus.Forbidden, null);
+            if (permit is not null && _endpoints[service.Owner.Id].Node != permit.Target)
+                return new InvokeResult(ServiceStatus.UnknownNode, null);
             status = _schemas.Validate(definition.Arguments, definition.Arguments.Minor, arguments, out var canonical);
             if (status != ServiceStatus.Ok)
                 return new InvokeResult(status, null);
             ExpireTransientOperations();
-            var content = $"{initiator.Id}\n{initiator.Generation}\n{command}\n{canonical!.Digest}";
-            if (origin is { } originKey)
-                content += $"\n{originKey.Provider.Id}\n{originKey.Provider.Generation}\n{originKey.Instance}\n{originKey.Node.Value}";
-            var digest = Hash(content);
-            if (_operationKeys.TryGetValue((instance, idempotencyKey), out var existingId))
+            ExpireTerminalOperations();
+            var digest = "";
+            var fingerprint = default(EffectFingerprint);
+            if (effectSequence is { } sequence)
             {
-                var existing = _operations[existingId];
-                if (existing.Digest != digest)
-                    return new InvokeResult(ServiceStatus.IdempotencyConflict, null);
-                RetryResult(existing);
-                return new InvokeResult(ServiceStatus.Duplicate, View(existing));
+                fingerprint = new EffectFingerprint(instance, service.ServiceType, command, idempotencyKey, canonical!.Digest);
+                if (record!.EffectScope is { } scope && sequence <= scope.LastSequence)
+                {
+                    var previous = scope.Window[sequence % scope.Window.Length];
+                    if (scope.LastSequence - sequence >= scope.Window.Length || previous?.Sequence != sequence)
+                        return new InvokeResult(ServiceStatus.StaleSequence, null);
+                    if (previous.Fingerprint != fingerprint)
+                        return new InvokeResult(ServiceStatus.IdempotencyConflict, null);
+                    if (!_operations.TryGetValue(previous.OperationId, out var scopedExisting))
+                        return new InvokeResult(ServiceStatus.Unknown, null);
+                    RetryResult(scopedExisting);
+                    return new InvokeResult(ServiceStatus.Duplicate, View(scopedExisting));
+                }
+                if (record.EffectScope is null && _effectScopeCount >= _options.MaxEffectScopes)
+                    return new InvokeResult(ServiceStatus.LimitExceeded, null);
+            }
+            else
+            {
+                var content = $"{initiator.Id}\n{initiator.Generation}\n{command}\n{canonical!.Digest}";
+                if (origin is { } originKey)
+                    content += $"\n{originKey.Provider.Id}\n{originKey.Provider.Generation}\n{originKey.Instance}\n{originKey.Node.Value}";
+                if (permit is not null)
+                    content += $"\n{permit.Actor}\n{permit.Source.Value}\n{permit.Target.Value}";
+                digest = Hash(content);
+                if (_operationKeys.TryGetValue((instance, idempotencyKey), out var existingId))
+                {
+                    if (!_operations.TryGetValue(existingId, out var existing))
+                        return new InvokeResult(ServiceStatus.Unknown, null);
+                    if (existing.Digest != digest)
+                        return new InvokeResult(ServiceStatus.IdempotencyConflict, null);
+                    RetryResult(existing);
+                    return new InvokeResult(ServiceStatus.Duplicate, View(existing));
+                }
+                if (_retiredOperationKeys.Contains((instance, idempotencyKey)))
+                    return new InvokeResult(ServiceStatus.Unknown, null);
             }
             if (record!.ActiveOperations >= _options.MaxActiveOperationsPerEndpoint ||
                 !CanQueue(1))
                 return new InvokeResult(ServiceStatus.Busy, null);
             if (_operations.Count >= _options.MaxOperations)
                 return new InvokeResult(ServiceStatus.LimitExceeded, null);
-            var operation = StartOperation(record, service, definition, canonical, digest, timeout, trafficClass, true, origin);
+            var operation = StartOperation(record, service, definition, canonical!, digest, timeout, trafficClass,
+                true, origin, permit);
             operation.IdempotencyKey = idempotencyKey;
-            _operationKeys.Add((instance, idempotencyKey), operation.Id);
+            if (effectSequence is { } accepted)
+            {
+                if (record.EffectScope is null)
+                {
+                    record.EffectScope = new EffectScopeState(_options.EffectIntentWindow);
+                    _effectScopeCount++;
+                }
+                var scope = record.EffectScope;
+                scope.LastSequence = accepted;
+                scope.Window[accepted % scope.Window.Length] = new EffectReceipt(accepted, fingerprint, operation.Id);
+            }
+            else
+                _operationKeys.Add((instance, idempotencyKey), operation.Id);
             if (definition.Transient)
                 _transientOperations.Enqueue((operation.Id, _clock() + TransientOperationTicks));
             return new InvokeResult(ServiceStatus.Ok, View(operation));
@@ -918,6 +1043,7 @@ public sealed class ServiceRuntime
             if (status != ServiceStatus.Ok)
                 return new DiscoverResult(status, []);
             ExpireScans();
+            ExpireTerminalOperations();
             if (_scans.TryGetValue((requester, scanKey), out var previous))
                 return previous.ServiceType == serviceType
                     ? new DiscoverResult(ServiceStatus.Duplicate, previous.Operations)
@@ -935,8 +1061,10 @@ public sealed class ServiceRuntime
             {
                 var definition = _schemas.FindCommand(candidates[i].ServiceType, SchemaRegistry.DescribeCommand)!;
                 _schemas.Validate(definition.Arguments, 0, probe.RootElement, out var canonical);
-                operations[i] = StartOperation(record!, candidates[i], definition, canonical!, "", _options.DefaultTimeoutTicks,
-                    trafficClass, false).Id;
+                var operation = StartOperation(record!, candidates[i], definition, canonical!, "", _options.DefaultTimeoutTicks,
+                    trafficClass, false);
+                operation.DiscoveryMemoHeld = true;
+                operations[i] = operation.Id;
             }
             _scans.Add((requester, scanKey), (serviceType, operations, _clock() + _options.ScanRetentionTicks));
             return new DiscoverResult(ServiceStatus.Ok, operations);
@@ -956,6 +1084,7 @@ public sealed class ServiceRuntime
             ExpireInbox();
             ExpireScans();
             ExpireTransientOperations();
+            ExpireTerminalOperations();
         }
     }
 
@@ -978,7 +1107,13 @@ public sealed class ServiceRuntime
         if (expired is null)
             return;
         foreach (var key in expired)
-            _scans.Remove(key);
+        {
+            if (!_scans.Remove(key, out var scan))
+                continue;
+            foreach (var id in scan.Operations)
+                if (_operations.TryGetValue(id, out var operation))
+                    operation.DiscoveryMemoHeld = false;
+        }
     }
 
     /// <summary>
@@ -1027,6 +1162,27 @@ public sealed class ServiceRuntime
             return _operations.TryGetValue(operationId, out var operation) && operation.Initiator == initiator
                 ? (ServiceStatus.Ok, View(operation)) : (ServiceStatus.Unknown, null);
         }
+    }
+
+    /// <summary>Only the host that submitted the command may consume its returned result.</summary>
+    public (OperationView? Operation, string? ResultJson) TrustedOperation(long operationId, TrustedCommandPermit permit)
+    {
+        lock (_gate)
+        {
+            if (!_operations.TryGetValue(operationId, out var operation) || !ReferenceEquals(operation.Permit, permit))
+                return (null, null);
+            var result = operation is { ResultState: ResultLeg.Delivered, ResultReason: null, Result: { } bytes }
+                ? Encoding.UTF8.GetString(bytes) : null;
+            return (View(operation), result);
+        }
+    }
+
+    /// <summary>Releases the Host's receipt reference after it records the result or abandons observation.</summary>
+    public void ReleaseTrustedOperation(long operationId, TrustedCommandPermit permit)
+    {
+        lock (_gate)
+            if (_operations.TryGetValue(operationId, out var operation) && ReferenceEquals(operation.Permit, permit))
+                operation.TrustedObserverAttached = false;
     }
 
     /// <summary>Only explicitly exposed results that the requesting endpoint received and accepted.</summary>
@@ -1185,6 +1341,16 @@ public sealed class ServiceRuntime
                 var size = delivery.InboxBytes;
                 if (items.Count > 0 && bytes + size > maxBytes)
                     break;
+                // The page budget is known: this is the one atomic boundary between a permission revoke and
+                // the first presentation. A presented command keeps its ACK even if the permit is revoked now.
+                if (delivery.Kind == DeliveryKind.Command &&
+                    _operations.TryGetValue(delivery.OperationId, out var trustedOperation) &&
+                    trustedOperation.Permit is { } trustedPermit && !trustedPermit.TryPresent(_clock(), delivery.Dispatched))
+                {
+                    if (!delivery.Dispatched)
+                        (revoked ??= []).Add((delivery, "access_revoked"));
+                    continue;
+                }
                 bytes += size;
                 delivery.Dispatched = true;
                 items.Add(Item(sequence, delivery));
@@ -1278,7 +1444,7 @@ public sealed class ServiceRuntime
         lock (_gate)
             return new ServiceRuntimeCounters(_endpoints.Count, _services.Count, _subscriptions.Count,
                 _activeDeliveries, _inbox.Count, _inboxBytes, _published, _created, _applied, _rejected, _failed,
-                _operations.Count, _outbox.Count);
+                _operations.Count, _outbox.Count, _retiredOperationKeys.Count, _reclaimedOperations);
     }
 
     // ---- Internals -------------------------------------------------------------------------
@@ -1375,27 +1541,28 @@ public sealed class ServiceRuntime
         while (_transientOperations.TryPeek(out var entry) && entry.Expires <= now)
         {
             _transientOperations.Dequeue();
-            var operation = _operations[entry.Id];
-            if (operation.Outcome == CommandOutcome.Pending || operation.ResultState == ResultLeg.InTransit)
+            if (!_operations.TryGetValue(entry.Id, out var operation))
+                continue;
+            if (HasLiveReceipt(operation))
             {
                 _transientOperations.Enqueue((entry.Id, now + TransientOperationTicks));
                 continue;
             }
-            _operations.Remove(entry.Id);
-            _operationKeys.Remove((operation.Instance, operation.IdempotencyKey));
+            ReclaimOperation(operation, preserveKey: operation.Permit is not null);
         }
     }
 
     private OperationRecord StartOperation(EndpointRecord initiator, ServiceRecord service, CommandDefinition definition,
         CanonicalPayload arguments, string digest, int timeout, PacketTrafficClass trafficClass, bool countsTowardsInitiator,
-        InvocationOrigin? origin = null)
+        InvocationOrigin? origin = null, TrustedCommandPermit? permit = null)
     {
         var provider = _endpoints[service.Owner.Id];
         var operation = new OperationRecord
         {
             Id = ++_nextOperation, Instance = service.Instance, ServiceType = service.ServiceType, Digest = digest,
             Initiator = initiator.Key, Provider = provider.Key, Definition = definition, TrafficClass = trafficClass,
-            CountsTowardsInitiator = countsTowardsInitiator, Origin = origin
+            CountsTowardsInitiator = countsTowardsInitiator, Origin = origin, Permit = permit,
+            TrustedObserverAttached = permit is not null
         };
         _operations.Add(operation.Id, operation);
         initiator.OperationsRevision++;
@@ -1409,7 +1576,7 @@ public sealed class ServiceRuntime
         request.OperationId = operation.Id;
         request.Command = definition.Name;
         request.Projection = "full";
-        Submit(request, origin?.Node ?? initiator.Node, provider.Node, trafficClass, timeout);
+        Submit(request, permit?.Source ?? origin?.Node ?? initiator.Node, provider.Node, trafficClass, timeout);
         return operation;
     }
 
@@ -1424,6 +1591,59 @@ public sealed class ServiceRuntime
         if (operation.CountsTowardsInitiator && _endpoints.TryGetValue(operation.Initiator.Id, out var initiator) &&
             initiator.Key == operation.Initiator)
             initiator.ActiveOperations--;
+        RememberTerminal(operation);
+    }
+
+    /// <summary>Queues a terminal operation for the bounded receipt-retention window.</summary>
+    private void RememberTerminal(OperationRecord operation)
+    {
+        if (operation.Definition.Transient || operation.TerminalQueued || operation.Outcome == CommandOutcome.Pending)
+            return;
+        operation.TerminalQueued = true;
+        _terminalOperations.Enqueue((operation.Id, _clock() + _options.TerminalOperationRetentionTicks));
+    }
+
+    /// <summary>
+    /// Frees terminal operation records after the receipt window once no live delivery or discovery memo
+    /// references them. Keyed effects move to the bounded replay history or keep their existing receipt.
+    /// </summary>
+    private void ExpireTerminalOperations()
+    {
+        var now = _clock();
+        while (_terminalOperations.TryPeek(out var entry) && entry.Expires <= now)
+        {
+            _terminalOperations.Dequeue();
+            if (!_operations.TryGetValue(entry.Id, out var operation))
+                continue;
+            if (HasLiveReceipt(operation))
+            {
+                _terminalOperations.Enqueue((entry.Id, now + _options.TerminalOperationRetentionTicks));
+                continue;
+            }
+            ReclaimOperation(operation, preserveKey: true);
+        }
+    }
+
+    private static bool HasLiveReceipt(OperationRecord operation) =>
+        operation.Outcome == CommandOutcome.Pending || operation.ResultState == ResultLeg.InTransit ||
+        operation.DiscoveryMemoHeld || operation.TrustedObserverAttached;
+
+    private void ReclaimOperation(OperationRecord operation, bool preserveKey)
+    {
+        var key = (operation.Instance, operation.IdempotencyKey);
+        if (_operationKeys.TryGetValue(key, out var keyed) && keyed == operation.Id)
+        {
+            if (preserveKey)
+            {
+                // Opaque effect keys have no watermark. Keeping the receipt preserves deduplication at capacity.
+                if (_retiredOperationKeys.Count >= _options.MaxRetiredOperationKeys)
+                    return;
+                _retiredOperationKeys.Add(key);
+            }
+            _operationKeys.Remove(key);
+        }
+        _operations.Remove(operation.Id);
+        _reclaimedOperations++;
     }
 
     /// <summary>Sends the recorded outcome from the provider's node back to the initiator.</summary>
@@ -1457,7 +1677,8 @@ public sealed class ServiceRuntime
         operation.ResultAttempts++;
         operation.ResultState = ResultLeg.InTransit;
         operation.ResultReason = null;
-        Submit(result, provider.Node, initiator.Node, operation.TrafficClass, _options.ResultTimeoutTicks);
+        Submit(result, provider.Node, operation.Permit?.Source ?? initiator.Node, operation.TrafficClass,
+            _options.ResultTimeoutTicks);
     }
 
     /// <summary>A repeated request may resend a known outcome; it never re-applies the command.</summary>
@@ -1503,6 +1724,8 @@ public sealed class ServiceRuntime
         foreach (var subscriptionId in record.Subscriptions.Values.ToArray())
             RemoveSubscription(record, _subscriptions[subscriptionId], reason);
         UnindexNode(record);
+        if (record.EffectScope is not null)
+            _effectScopeCount--;
         _endpoints.Remove(record.Key.Id);
     }
 
@@ -1644,6 +1867,9 @@ public sealed class ServiceRuntime
         if (delivery.Kind == DeliveryKind.Event)
             return CanSubscribe(service, requester, owner) ? null : "access_revoked";
         var operation = _operations[delivery.OperationId];
+        if (delivery.Kind == DeliveryKind.Command && operation.Permit is { } permit &&
+            (!permit.CanPresent(_clock(), delivery.Dispatched) || owner.Node != permit.Target))
+            return "access_revoked";
         if (delivery.Kind == DeliveryKind.Command && operation.Origin is { } origin &&
             ResidentCommandNode(requester, origin.Provider, origin.Instance, NetworkShellService) != origin.Node)
             return "origin_unavailable";
@@ -1749,13 +1975,14 @@ public sealed class ServiceRuntime
             using var document = JsonDocument.Parse(bytes);
             payload = document.RootElement.Clone();
         }
-        var serviceType = delivery.Kind == DeliveryKind.Event ? null
-            : _operations.TryGetValue(delivery.OperationId, out var operation) ? operation.ServiceType : null;
+        var operation = delivery.Kind == DeliveryKind.Event ? null : _operations.GetValueOrDefault(delivery.OperationId);
         return new InboxItem(sequence, delivery.Id, ServiceNames.Code(delivery.Kind), delivery.MessageId,
             delivery.OperationId, delivery.Recipient.Id, delivery.Recipient.Generation, delivery.SubscriptionKey,
-            delivery.Instance, serviceType, delivery.Command, delivery.Producer.Id, delivery.Producer.Generation,
+            delivery.Instance, operation?.ServiceType, delivery.Command, delivery.Producer.Id, delivery.Producer.Generation,
             delivery.ProducerSequence, delivery.Schema.Id, delivery.Schema.Major, delivery.Minor, delivery.Projection,
-            delivery.Outcome, delivery.OutcomeReason, payload, delivery.CreatedTick, delivery.DeadlineTick);
+            delivery.Outcome, delivery.OutcomeReason, payload, delivery.CreatedTick, delivery.DeadlineTick,
+            delivery.Kind == DeliveryKind.Command ? operation?.Permit?.Actor : null,
+            delivery.Kind == DeliveryKind.Command ? operation?.Permit?.OperatorSession : null);
     }
 
     private static DeliveryView View(DeliveryRecord delivery) => new(delivery.Id, delivery.MessageId, delivery.State,

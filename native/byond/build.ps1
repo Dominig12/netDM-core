@@ -264,16 +264,24 @@ if ($LASTEXITCODE -ne 0) { throw 'The Win32 bridge build failed.' }
 $null = New-Item -ItemType Directory -Force -Path $Destination
 $dll = Find-Artifact 'netdm_byond.dll'
 $test = Find-Artifact 'netdm_bridge_test.exe'
+$limits = Find-Artifact 'netdm_limits_test.exe'
+$queues = Find-Artifact 'netdm_queues_test.exe'
 $dllOut = Join-Path $Destination 'netdm_byond.dll'
 $testOut = Join-Path $Destination 'netdm_bridge_test.exe'
+$limitsOut = Join-Path $Destination 'netdm_limits_test.exe'
+$queuesOut = Join-Path $Destination 'netdm_queues_test.exe'
 Copy-Item -LiteralPath $dll -Destination $dllOut -Force
 Copy-Item -LiteralPath $test -Destination $testOut -Force
+Copy-Item -LiteralPath $limits -Destination $limitsOut -Force
+Copy-Item -LiteralPath $queues -Destination $queuesOut -Force
 
 $imports = @()
 if (-not $NoVerify) {
     Write-Step 'Verify'
     Assert-I386PE $dllOut
     Assert-I386PE $testOut
+    Assert-I386PE $limitsOut
+    Assert-I386PE $queuesOut
     $imports = @(Assert-BridgeExports $dllOut $objdump)
     Write-Host "   PE machine i386, exports: $($exports -join ', ')"
 }
@@ -285,4 +293,6 @@ Write-Host ("NETDM_BRIDGE_READY arch=i386 dll={0} sha256={1} bytes={2} config={3
 Write-Host ("toolchain: {0}; {1}" -f $MinGw.Version, $bin)
 if ($imports.Count) { Write-Host ("imports: {0}" -f ($imports -join ', ')) }
 Write-Host ("test exe: {0}" -f $testOut)
+Write-Host ("limits exe: {0}" -f $limitsOut)
+Write-Host ("queues exe: {0}" -f $queuesOut)
 Write-Host "integration test: pwsh -File scripts/test-byond-bridge.ps1 -BridgeBuild '$Destination'"

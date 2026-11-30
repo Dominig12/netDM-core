@@ -5,6 +5,9 @@ namespace NetDM.Services;
 
 public sealed partial class SchemaRegistry
 {
+    public const int ShellKnowledgeMaxItems = 64;
+    public const int ShellKnowledgeMaxChars = 3_600;
+
     private static void RegisterShell(SchemaRegistry registry)
     {
         // network.shell (§14.6, P11): a device runs one line of the network shell for whoever reached it.
@@ -78,14 +81,14 @@ public sealed partial class SchemaRegistry
         registry.Register(new SchemaDefinition("shell.knowledge_request", 1, 0,
         [
             new SchemaField("since", SchemaFieldType.Integer, false, 0),
-            new SchemaField("limit", SchemaFieldType.Integer, false, 1, 64)
+            new SchemaField("limit", SchemaFieldType.Integer, false, 1, ShellKnowledgeMaxItems)
         ], new Dictionary<string, IReadOnlyList<string>> { ["full"] = ["since", "limit"] }, MaxPayloadBytes: 96));
         registry.Register(new SchemaDefinition("shell.knowledge", 1, 0,
         [
             new SchemaField("status", SchemaFieldType.Enum, true, Values: ["complete", "partial", "reset"]),
             new SchemaField("revision", SchemaFieldType.Integer, true, 0),
-            new SchemaField("count", SchemaFieldType.Integer, true, 0, 64),
-            new SchemaField("items", SchemaFieldType.Text, true, MaxLength: 3600)
+            new SchemaField("count", SchemaFieldType.Integer, true, 0, ShellKnowledgeMaxItems),
+            new SchemaField("items", SchemaFieldType.Text, true, MaxLength: ShellKnowledgeMaxChars)
         ], new Dictionary<string, IReadOnlyList<string>> { ["full"] = ["status", "revision", "count", "items"] }, MaxPayloadBytes: 4096));
         registry.RegisterCommand("network.shell", "scan", "shell.scan_request", 1, "shell.scan", 1);
         // P12.2 presence: one network entity per operator, on a device's shell; "act" runs a line there.

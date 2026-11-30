@@ -1,0 +1,15 @@
+// Same golden world for the vendored MOLOT copy.
+#define NETDM_GOLDEN_GAME 1
+#ifndef PROC_REF
+#define PROC_REF(X) (.proc/##X)
+#endif
+#ifndef INVOKE_ASYNC
+#define INVOKE_ASYNC(proc_owner, proc_path, proc_arguments...) call(proc_owner, proc_path)(##proc_arguments)
+#endif
+
+#include "netdm_ipc_version.g.dm"
+#include "netdm_bridge.dm"
+#define request(fields) golden_capture(fields)
+#include "netdm_bridge_ops.g.dm"
+#undef request
+#include "golden.dm"

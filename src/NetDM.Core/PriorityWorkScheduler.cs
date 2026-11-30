@@ -17,10 +17,12 @@ public sealed record WorkSchedulerOptions(
             throw new ArgumentOutOfRangeException(nameof(QueueCapacity));
         if (BudgetMillisecondsPer100Ms is < 0 or > 100)
             throw new ArgumentOutOfRangeException(nameof(BudgetMillisecondsPer100Ms));
-        // The delivery share is carved out of the whole budget, never added to it; without a budget it is unused.
+        // A budgeted scheduler must be able to admit work from every priority it accepts.
+        // Without a budget the reserved share is unused.
         if (DeliveryBudgetMillisecondsPer100Ms < 0 ||
-            (BudgetMillisecondsPer100Ms > 0 && DeliveryBudgetMillisecondsPer100Ms > BudgetMillisecondsPer100Ms))
-            throw new ArgumentOutOfRangeException(nameof(DeliveryBudgetMillisecondsPer100Ms));
+            (BudgetMillisecondsPer100Ms > 0 && DeliveryBudgetMillisecondsPer100Ms >= BudgetMillisecondsPer100Ms))
+            throw new ArgumentOutOfRangeException(nameof(DeliveryBudgetMillisecondsPer100Ms),
+                "The delivery share must leave a positive background budget when budgeting is enabled.");
     }
 }
 
@@ -30,7 +32,7 @@ public sealed record WorkSchedulerCounters(
     long Completed, long Cancelled, long Failed,
     double QueueWaitP50Us, double QueueWaitP95Us, double WorkP95Us,
     int BudgetMillisecondsPer100Ms,
-    /// <summary>Jobs that waited for the next window in the delivery lane and in the background lane.</summary>
+    /// <summary>Budget waits started in the delivery lane and in the background lane.</summary>
     long BudgetWaitsDelivery, long BudgetWaitsBackground);
 
 /// <summary>
@@ -95,6 +97,7 @@ public sealed class PriorityWorkScheduler : IAsyncDisposable
     private readonly Queue<IWork>[] _queues = [new(), new(), new()];
     private readonly object _gate = new();
     private readonly SemaphoreSlim _signal = new(0);
+    private readonly LinkedList<SemaphoreSlim> _deliveryWaiters = new();
     private readonly CancellationTokenSource _shutdown = new();
     private readonly Task[] _workers;
     private readonly WorkSchedulerOptions _options;
@@ -181,12 +184,21 @@ public sealed class PriorityWorkScheduler : IAsyncDisposable
             Interlocked.Increment(ref _accepted);
             result = item.Task;
             _signal.Release();
+            if (priority != WorkPriority.Background && _deliveryWaiters.First is { } waiter &&
+                _budget!.TryEnter(priority, Microseconds(Stopwatch.GetTimestamp()), out _))
+            {
+                _deliveryWaiters.RemoveFirst();
+                waiter.Value.Release();
+            }
             return true;
         }
     }
 
     private async Task WorkerAsync()
     {
+        using var deliverySignal = _budget is not null ? new SemaphoreSlim(0, 1) : null;
+        var deliveryWaiter = deliverySignal is not null ? new LinkedListNode<SemaphoreSlim>(deliverySignal) : null;
+
         while (true)
         {
             try { await _signal.WaitAsync(_shutdown.Token).ConfigureAwait(false); }
@@ -196,6 +208,7 @@ public sealed class PriorityWorkScheduler : IAsyncDisposable
             var waitMilliseconds = 0;
             WorkPriority? refused = null;
             var queued = false;
+            var waitForDelivery = false;
             lock (_gate)
             {
                 for (var i = 0; i < WeightedOrder.Length; i++)
@@ -219,6 +232,12 @@ public sealed class PriorityWorkScheduler : IAsyncDisposable
                     _queueCount--;
                     break;
                 }
+
+                // Enqueue uses the same lock, so an eligible delivery cannot slip past registration.
+                waitForDelivery = item is null && refused == WorkPriority.Background &&
+                    _budget!.TryEnter(WorkPriority.Interactive, Microseconds(Stopwatch.GetTimestamp()), out _);
+                if (waitForDelivery)
+                    _deliveryWaiters.AddLast(deliveryWaiter!);
             }
             if (item is null)
             {
@@ -228,8 +247,30 @@ public sealed class PriorityWorkScheduler : IAsyncDisposable
                         Interlocked.Increment(ref _budgetWaitsBackground);
                     else
                         Interlocked.Increment(ref _budgetWaitsDelivery);
-                    try { await Task.Delay(waitMilliseconds, _shutdown.Token).ConfigureAwait(false); }
+                    try
+                    {
+                        if (waitForDelivery)
+                            await deliverySignal!.WaitAsync(waitMilliseconds, _shutdown.Token).ConfigureAwait(false);
+                        else
+                            await Task.Delay(waitMilliseconds, _shutdown.Token).ConfigureAwait(false);
+                    }
                     catch (OperationCanceledException) { break; }
+                    finally
+                    {
+                        if (waitForDelivery)
+                        {
+                            lock (_gate)
+                            {
+                                if (deliveryWaiter!.List is not null)
+                                    _deliveryWaiters.Remove(deliveryWaiter);
+                                else
+                                    // Enqueue may have signalled just after the timeout. Clear that wake before reuse.
+                                    deliverySignal!.Wait(0);
+                            }
+                        }
+                    }
+                    // The budget left the item queued. Restore this worker's permit before selecting again.
+                    _signal.Release();
                 }
                 continue;
             }

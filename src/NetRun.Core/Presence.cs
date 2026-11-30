@@ -111,16 +111,23 @@ public sealed class PresenceRegistry(
     {
         if (identity.IsNone || host.IsNone)
             return new PresenceResult(PresenceStatus.InvalidRequest, null, "arguments");
+        var core = _lives.CoreOn(host);
+        if (core is null || core.Identity != identity)
+            return new PresenceResult(PresenceStatus.HostUnavailable, null, "no_core");
+        return EnterOperator(identity, core.Controller, host);
+    }
+
+    public PresenceResult EnterOperator(IdentityId identity, PrincipalId controller, HostId host)
+    {
+        if (identity.IsNone || controller.IsNone || host.IsNone)
+            return new PresenceResult(PresenceStatus.InvalidRequest, null, "arguments");
         if (_presences.TryGetValue(identity.Value, out var existing))
             return new PresenceResult(PresenceStatus.Busy, existing.Snapshot(), "already_present");
         if (_presences.Count >= _options.MaxPresences)
             return new PresenceResult(PresenceStatus.LimitExceeded, null, "limit");
-        var core = _lives.CoreOn(host);
-        if (core is null || core.Identity != identity)
-            return new PresenceResult(PresenceStatus.HostUnavailable, null, "no_core");
         if (_hosts.Get(host) is not { Available: true })
             return new PresenceResult(PresenceStatus.HostUnavailable, null, "host");
-        var record = new Record(identity, core.Controller, host);
+        var record = new Record(identity, controller, host);
         _presences[identity.Value] = record;
         return new PresenceResult(PresenceStatus.Ok, record.Snapshot());
     }
@@ -155,7 +162,7 @@ public sealed class PresenceRegistry(
         if (_routes is null)
             return new PresenceResult(PresenceStatus.NoRoute, record.Snapshot(), "no_transport");
         var plan = _routes.Plan(record.Host, destination);
-        if (plan is not { } route || route.Hops <= 0)
+        if (plan is not { } route || route.Hops < 0)
             return new PresenceResult(PresenceStatus.NoRoute, record.Snapshot(), "no_route");
         record.State = PresenceState.Traveling;
         record.Source = record.Host;
@@ -210,7 +217,7 @@ public sealed class PresenceRegistry(
                 Return(record, "destination_gone");
                 continue;
             }
-            if (_routes is null || _routes.Plan(record.Host, record.Destination) is not { } route || route.Hops <= 0)
+            if (_routes is null || _routes.Plan(record.Host, record.Destination) is not { } route || route.Hops < 0)
             {
                 Return(record, "route_lost");
                 continue;

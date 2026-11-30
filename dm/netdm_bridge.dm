@@ -2,7 +2,7 @@
 // Include in a .dme; the x86 bridge must be trusted by DreamDaemon.
 // Ordinary calls only access bounded local queues. stop() joins the worker.
 // The operation procs themselves are generated into netdm_bridge_ops.g.dm from
-// contracts/ipc-1.1.json; the DME must include both files.
+// contracts/ipc-1.2.json; the DME must include both files.
 #ifndef NETDM_DLL
 #define NETDM_DLL "netdm_byond.dll"
 #endif
@@ -17,6 +17,7 @@
     var/last_lost_responses = 0
     var/framed = FALSE
     var/protocol_minor = 0
+    var/handshake_minor = 0
     var/connected = FALSE
     var/owner_fence = null
     var/command_sequence = 0
@@ -32,7 +33,7 @@
     framed = TRUE
 
 /datum/netdm_bridge/v1/staged
-    protocol_minor = 1
+    protocol_minor = NETDM_IPC_PROTOCOL_MINOR
 
 /datum/netdm_bridge/proc/initialize()
     ready = (call_ext(NETDM_DLL, "netdm_init")() == "1")
@@ -50,6 +51,7 @@
     stream_id = null
     command_sequence = 0
     handshake_request_id = null
+    handshake_minor = 0
     reset_request_id = null
     receipt_cursor = framed ? "0" : 0
     receipt_pending = FALSE
@@ -60,9 +62,17 @@
 /datum/netdm_bridge/proc/negotiate(server_id, round_epoch)
     if(!framed || !connected || owner_fence || handshake_request_id)
         return null
-    return request(list("op" = "hello", "protocolMajor" = 1, "protocolMinor" = protocol_minor,
-        "serverId" = server_id, "roundEpoch" = round_epoch))
+    handshake_minor = wire_protocol_minor()
+    return request(list("op" = "hello", "protocolMajor" = NETDM_IPC_PROTOCOL_MAJOR,
+        "protocolMinor" = handshake_minor, "serverId" = server_id, "roundEpoch" = round_epoch))
 
+/// The wire minor is generated from the contract; only an explicit development override may ask for framed 1.0.
+/datum/netdm_bridge/proc/wire_protocol_minor()
+    // Missing env or any other value keeps the contract version.
+    if(world.GetConfig("env", "NETDM_IPC_PROTOCOL_MINOR") == "0")
+        // Explicit opt-in for the developer stand; the field is still sent, never inferred from absence.
+        return 0
+    return protocol_minor
 /datum/netdm_bridge/proc/recover_session(reason)
     clear_session()
     if(framed)
@@ -106,7 +116,7 @@
 
 // The staged snapshot/service/delivery procs, the research family, the MOLOT
 // netrun family and the legacy game_*/packet_* slots live in
-// netdm_bridge_ops.g.dm, generated from contracts/ipc-1.1.json. Nothing below
+// netdm_bridge_ops.g.dm, generated from contracts/ipc-1.2.json. Nothing below
 // this line is generated: it is the hand-written transport core (handshake,
 // receipts poll, pump, callbacks).
 
@@ -179,7 +189,7 @@
         if(hello_reply)
             handshake_request_id = null
             var/list/session = message["session"]
-            if(message["ok"] && islist(session) && session["protocolMajor"] == 1 && session["protocolMinor"] == protocol_minor)
+            if(message["ok"] && islist(session) && session["protocolMajor"] == NETDM_IPC_PROTOCOL_MAJOR && session["protocolMinor"] == handshake_minor)
                 owner_fence = session["ownerFence"]
                 stream_id = message["streamId"]
         if(reset_request_id && message["id"] == reset_request_id)

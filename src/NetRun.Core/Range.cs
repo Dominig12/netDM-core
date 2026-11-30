@@ -1,3 +1,5 @@
+using NetDM.Core;
+
 namespace NetRun.Core;
 
 /// <summary>
@@ -11,4 +13,11 @@ public interface IHopDistance
     /// reach it, which is a refusal and not a "probably fine".
     /// </summary>
     int Distance(HostId from, HostId to);
+}
+
+public interface IHostNeighborhood : IHopDistance
+{
+    IReadOnlyDictionary<NodeId, int> ReachableNodes(HostId origin, int radius);
+
+    bool CanDiscover(PrincipalId principal, HostSnapshot host);
 }

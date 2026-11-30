@@ -8,6 +8,7 @@ internal static class ResourceTests
 {
     public static void Run()
     {
+        CheckReservationChurn();
         Section("virtual resources");
         var clock = new ManualSimulationClock();
         var runtime = new NetRunRuntime(clock);
@@ -106,5 +107,30 @@ internal static class ResourceTests
         Equal(ReservationStatus.InsufficientStorage,
             runtime.Resources.ReserveStorage(host.Id, owner, 2_000, 1_000).Status,
             "storage reservations respect the component size");
+    }
+
+    private static void CheckReservationChurn()
+    {
+        var clock = new ManualSimulationClock();
+        var ledger = new ResourceLedger(clock, new ResourceLedgerOptions(MaxReservations: 1, MaxFinishedReservations: 2));
+        var provider = new HostId(1);
+        var owner = new PrincipalId(1);
+        ledger.Attach(provider, new ComputeComponent(4, 4), null, null);
+        ReservationId oldest = default;
+        for (var index = 0; index < 8; index++)
+        {
+            var reservation = ledger.ReserveCompute(provider, owner, 1, 1_000);
+            Equal(ReservationStatus.Ok, reservation.Status, "finished history cannot exhaust active capacity");
+            var id = reservation.Reservation!.Id;
+            if (index == 0)
+                oldest = id;
+            Equal(ReservationStatus.Ok, ledger.Consume(id), "a reservation is consumed once");
+            Equal(ReservationStatus.Duplicate, ledger.Release(id, owner), "a retained retry cannot refund consumed CU");
+            clock.Advance(1_000);
+            ledger.AdvanceTo(clock.NowMilliseconds);
+        }
+        Equal(0, ledger.ActiveCount, "churn leaves no active holds");
+        Equal(2, ledger.Provider(provider).Length, "retained history stays bounded");
+        Equal(ReservationStatus.UnknownReservation, ledger.Release(oldest, owner), "evicted holds never refund CU");
     }
 }

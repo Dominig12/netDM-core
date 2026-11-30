@@ -2,6 +2,9 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(NetDMSchedulerProfile)' == 'true'">
+    <DefineConstants>$(DefineConstants);NETDM_SCHEDULER_PROFILE</DefineConstants>
+  </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../NetDM.Core/NetDM.Core.csproj" />
     <ProjectReference Include="../NetDM.Services/NetDM.Services.csproj" />
