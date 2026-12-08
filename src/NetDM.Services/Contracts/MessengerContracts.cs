@@ -15,11 +15,12 @@ public sealed partial class SchemaRegistry
         [
             new SchemaField("id", SchemaFieldType.Text, true, MaxLength: 64),
             new SchemaField("text", SchemaFieldType.Text, true, MaxLength: 4000),
-            new SchemaField("sender", SchemaFieldType.Text, true, MaxLength: 128),
+            new SchemaField("sender", SchemaFieldType.Text, true, MaxLength: 256),
             new SchemaField("from", SchemaFieldType.Text, false, MaxLength: 64),
             new SchemaField("automated", SchemaFieldType.Boolean, false),
+            new SchemaField("fakejob", SchemaFieldType.Text, false, MaxLength: 600),
             new SchemaField("photo", SchemaFieldType.Boolean, false)
-        ], new Dictionary<string, IReadOnlyList<string>> { ["full"] = ["id", "text", "sender", "from", "automated", "photo"] },
+        ], new Dictionary<string, IReadOnlyList<string>> { ["full"] = ["id", "text", "sender", "from", "automated", "fakejob", "photo"] },
             MaxPayloadBytes: 8192));
         registry.Register(new SchemaDefinition("pda.receipt", 1, 0,
         [
@@ -29,16 +30,18 @@ public sealed partial class SchemaRegistry
         ], new Dictionary<string, IReadOnlyList<string>> { ["full"] = ["id", "state", "reason"] }, MaxPayloadBytes: 256));
         registry.RegisterCommand("pda.messenger", "deliver", "pda.message", 1, "pda.receipt", 1);
 
-        // Authoritative messenger (P7): the sender's PDA hands a message to a message server ("relay"),
+        // The sender's device hands a message to a message server ("relay"),
         // the server logs it and delivers it to each recipient, and reports each recipient's outcome
         // back to the sender ("status"). "to" is a comma-separated list of messenger instances.
         registry.Register(new SchemaDefinition("pda.relay", 1, 0,
         [
             new SchemaField("id", SchemaFieldType.Text, true, MaxLength: 64),
             new SchemaField("text", SchemaFieldType.Text, true, MaxLength: 4000),
-            new SchemaField("sender", SchemaFieldType.Text, true, MaxLength: 128),
-            new SchemaField("to", SchemaFieldType.Text, true, MaxLength: 1024)
-        ], new Dictionary<string, IReadOnlyList<string>> { ["full"] = ["id", "text", "sender", "to"] }, MaxPayloadBytes: 8192));
+            new SchemaField("sender", SchemaFieldType.Text, true, MaxLength: 256),
+            new SchemaField("to", SchemaFieldType.Text, true, MaxLength: 1024),
+            new SchemaField("automated", SchemaFieldType.Boolean, false),
+            new SchemaField("fakejob", SchemaFieldType.Text, false, MaxLength: 600)
+        ], new Dictionary<string, IReadOnlyList<string>> { ["full"] = ["id", "text", "sender", "to", "automated", "fakejob"] }, MaxPayloadBytes: 8192));
         registry.Register(new SchemaDefinition("pda.relay_state", 1, 0,
         [
             new SchemaField("id", SchemaFieldType.Text, true, MaxLength: 64),

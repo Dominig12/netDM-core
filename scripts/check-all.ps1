@@ -85,6 +85,14 @@ if ($groups -contains 'host') {
             pwsh -NoProfile -File scripts/gen-dm-shared.ps1 -Check
         }
     } { param($out) $out -match 'DM_SHARED_GEN_OK' }
+    Invoke-Check 'Station device catalog' {
+        if (Test-Path -LiteralPath $GameRepository) {
+            pwsh -NoProfile -File scripts/gen-station-devices.ps1 -Check -GameRepository $GameRepository
+        }
+        else {
+            pwsh -NoProfile -File scripts/gen-station-devices.ps1 -Check
+        }
+    } { param($out) $out -match 'STATION_DEVICES_GEN_OK' }
 }
 if ($groups -contains 'tgui') {
     $tgui = Join-Path $GameRepository 'tgui'

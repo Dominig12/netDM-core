@@ -16,11 +16,11 @@ public sealed class DiagnosticsContent : IHostServiceExtension
     public const string Type = "network.diagnostics";
     public string ServiceType => Type;
 
-    public JsonElement Answer(IGameNetwork game, HostCommand command, out Action? onAccepted)
+    public JsonElement Answer(IGameNetwork game, IGameSession session, HostCommand command, out Action? onAccepted)
     {
         onAccepted = null;
-        var world = game.Snapshot;
-        var node = game.Services.ProviderNode(command.Instance);
+        var world = session.Medium.Snapshot;
+        var node = session.Services.ProviderNode(command.Instance);
         using var arguments = JsonDocument.Parse(command.Arguments);
         if (command.Command == "trace")
         {
@@ -35,7 +35,8 @@ public sealed class DiagnosticsContent : IHostServiceExtension
             });
         }
         // link_state. A provider whose node left the world between delivery and answer reports nothing live.
-        return LinkState(node is { } self ? NetworkDiagnostics.LinkState(world, game.Wiring, self) : null);
+        return LinkState(node is { } self && game.CapturePowerState(session) is { } power
+            ? NetworkDiagnostics.LinkState(power.World, power.Wiring, self) : null);
     }
 
     private static JsonElement LinkState(LinkStateReport? report) =>

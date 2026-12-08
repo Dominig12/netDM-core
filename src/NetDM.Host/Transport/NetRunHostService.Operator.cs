@@ -1,3 +1,4 @@
+using System.Text.Json;
 using NetDM.Services;
 using NetRun.Core;
 using NetRun.Runtime;
@@ -9,10 +10,10 @@ internal sealed partial class NetRunHostService
     private const long OperatorIdleMilliseconds = 60_000;
     private const int OperatorIntentWindow = 64;
 
-    private readonly record struct OperatorIntent(string Action, HostId Target, bool Preset);
+    private readonly record struct OperatorIntent(string Action, HostId Target, bool Preset, string? ServiceLine = null);
 
     private sealed record OperatorIntentReceipt(int Number, OperatorIntent Intent,
-        ActionOutcome? Action = null, ProgramResult? Program = null);
+        ActionOutcome? Action = null, ProgramResult? Program = null, JsonElement? ServiceOutput = null);
 
     private sealed record OperatorSession(string Name, long Sequence, IdentityId Identity, HostId Deck, EndpointKey Endpoint,
         Guid StreamId)
@@ -198,7 +199,7 @@ internal sealed partial class NetRunHostService
     }
 
     public ActionOutcome ExecuteOperator(string name, EndpointKey endpoint, long sequence, string actionId, HostId target,
-        bool doorAccess, int intent)
+        bool doorAccess, int intent, string? commandAccess)
     {
         lock (_gate)
         {
@@ -222,14 +223,16 @@ internal sealed partial class NetRunHostService
             if (origin.IsNone)
                 outcome = new ActionOutcome(ActionStatus.InvalidState, OperationId.None, action.Descriptor.Kind,
                     action.Descriptor.Category, Reason: "operator_not_ready");
-            else if (action is RemoteDoorAction && (!doorAccess || !AuthorizeOperatorDoor(principal, target, session)))
-                outcome = new ActionOutcome(ActionStatus.Forbidden, OperationId.None, ActionKind.Command,
-                    ActionCategory.Connectivity, Reason: "access_denied");
+            else if (action is IRemoteGameAction && ((action is RemoteDoorAction ? !doorAccess : commandAccess is null) ||
+                action.Descriptor.ServiceKey is not { } service || !AuthorizeOperatorDevice(principal, target, session, service)))
+                outcome = new ActionOutcome(ActionStatus.Forbidden, OperationId.None, action.Descriptor.Kind,
+                    action.Descriptor.Category, Reason: "access_denied");
             else
             {
                 var key = $"op-{session.StreamId:N}-{session.Identity.Value:x}-{intent:x}";
                 var request = new ActionRequest(principal, session.Deck, actionId == "net.scan" ? origin : target,
-                    EntityId.None, ProcessId.None, CorrelationId.None, key, OriginHost: origin, OperatorSession: session.Sequence);
+                    EntityId.None, ProcessId.None, CorrelationId.None, key, OriginHost: origin, OperatorSession: session.Sequence,
+                    CommandAccess: commandAccess);
                 outcome = _runtime.Actions.Execute(request, action);
             }
             session.RememberIntent(new OperatorIntentReceipt(intent, requestIntent, Action: outcome));
@@ -264,7 +267,7 @@ internal sealed partial class NetRunHostService
             ProgramResult outcome;
             if (origin.IsNone)
                 outcome = new ProgramResult(ProgramStatus.InvalidDefinition, ProcessId.None, "operator_not_ready");
-            else if (!doorAccess || !AuthorizeOperatorDoor(principal, target, session))
+            else if (!doorAccess || !AuthorizeOperatorDevice(principal, target, session, RemoteDoorAction.ServiceType))
                 outcome = new ProgramResult(ProgramStatus.Forbidden, ProcessId.None, "access_denied");
             else
             {
@@ -277,12 +280,14 @@ internal sealed partial class NetRunHostService
         }
     }
 
-    private bool AuthorizeOperatorDoor(PrincipalId principal, HostId target, OperatorSession session)
+    private bool AuthorizeOperatorDevice(PrincipalId principal, HostId target, OperatorSession session, string service)
     {
-        const string service = RemoteDoorAction.ServiceType;
-        if (!_runtime.Knowledge.Holds(principal, target, KnowledgeLevel.Observed) ||
-            _runtime.Hosts.Get(target) is not { Available: true, Services: { } services } ||
-            !services.TryInstance(service, out _))
+        var transport = _game.CaptureSession();
+        if (transport.Packets.ReceiptStreamId != session.StreamId ||
+            !_runtime.Knowledge.Holds(principal, target, KnowledgeLevel.Observed) ||
+            _runtime.Hosts.Get(target) is not { Available: true, Services: { } services } host ||
+            !services.TryInstance(service, out var instance) ||
+            FindDeviceProvider(transport, session.Endpoint, host, service, instance) is null)
             return false;
         if (_runtime.Authority.Authorize(principal, target, CapabilityCategory.Control, service).Allowed)
             return true;

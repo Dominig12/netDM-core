@@ -14,38 +14,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path -LiteralPath $GameRepository).Path
 $build = (Resolve-Path -LiteralPath $BuildDirectory).Path
-$files = @('tgstation.dme', 'code/game/world.dm', 'code/game/area/areas.dm', 'code/controllers/subsystem/netdm_observe.dm',
-    'code/__DEFINES/netdm.dm', 'code/modules/netdm/netdm_bridge.dm', 'code/modules/netdm/netdm_bridge_ops.g.dm', 'code/modules/netdm/netdm_ipc_version.g.dm',
-    'code/modules/netdm/apc_map.dm',
-    'code/modules/netdm/netdm_node.dm', 'code/modules/netdm/topology_view.dm',
-    'code/modules/netdm/camera_access.dm', 'code/game/machinery/computer/camera.dm', 'code/modules/atmospherics/machinery/airalarm.dm',
-    'code/game/machinery/camera/camera.dm', 'code/modules/modular_computers/computers/item/pda.dm',
-    'code/modules/netdm/netdm_services.dm', 'code/modules/netdm/netrun_adapter.dm', 'code/modules/netdm/netrun_client.dm', 'code/modules/netdm/network_diagnostics.dm', 'code/modules/netdm/network_terminal.dm', 'code/modules/netdm/netdm_service_lane.dm', 'code/modules/netdm/atmos_telemetry.dm', 'code/modules/netdm/research_shadow.dm', 'code/modules/netdm/messenger_shadow.dm', 'code/modules/netdm/messenger_relay.dm', 'code/modules/netdm/radio_shadow.dm', 'code/modules/netdm/radio_uplink.dm', 'code/modules/netdm/door_control_shadow.dm', 'code/modules/research/techweb/netdm_research_hooks.dm', 'code/modules/admin/admin_verbs.dm', 'code/modules/modular_computers/file_system/programs/messenger/messenger_program.dm',
-    'code/modules/buildmode/submodes/area_edit.dm', 'code/modules/lighting/lighting_turf.dm',
-    'code/modules/netdm/network_space_actor.dm',
-    'code/modules/power/apc.dm', 'code/modules/shuttle/docking.dm', 'code/controllers/subsystem/mapping.dm',
-    'code/modules/modular_computers/computers/item/computer.dm', 'code/modules/modular_computers/computers/item/computer_ui.dm',
-    'code/modules/research/techweb/nodes/robotics_nodes.dm',
-    # ResearchEvidence call sites (14.11.2026): the points carry their source machine.
-    'code/modules/research/techweb/_techweb.dm', 'code/modules/research/destructive_analyzer.dm', 'code/modules/research/experimentor.dm',
-    'code/game/machinery/doppler_array.dm', 'code/modules/power/tesla/coil.dm', 'code/modules/power/singularity/collector.dm',
-    'code/modules/surgery/experimental_dissection.dm', 'code/modules/netdm/network_space.dm', 'code/modules/netdm/network_immersion.dm',
-    # Every legacy writer of research points must be in the build: a copied world without one proves
-    # nothing about single-writer rules (17.11.2026).
-    'code/modules/atmospherics/gasmixtures/reactions.dm', 'code/modules/atmospherics/machinery/components/electrolyzer/electrolyzer_reactions.dm',
-    'modular_bluemoon/code/game/machinery/astro_sensor.dm',
-    'modular_bluemoon/white_steel/inner/discovery_research/discoverable_component.dm',
-    'code/__DEFINES/dcs/signals.dm', 'code/game/machinery/_machinery.dm',
-    'code/modules/mapping/space_management/space_reservation.dm', 'code/modules/unit_tests/_unit_tests.dm',
-    'code/modules/unit_tests/netdm_background_service.dm',
-    'code/modules/unit_tests/netdm_observe.dm', 'code/modules/unit_tests/netrun_client_life.dm', 'code/modules/unit_tests/_unit_tests.dm')
 # `pwsh -File` passes a list as one comma-separated string.
 $Defines = @($Defines | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-foreach ($file in $files) {
-    $target = Join-Path $build $file
-    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
-    Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $target -Force
-}
+& (Join-Path $PSScriptRoot '../deploy/bluemoon/Sync-GameSource.ps1') -GameRepository $repo -Destination $build
 if ($WithTgui) {
     foreach ($asset in 'tgui.html', 'tgui.bundle.js', 'tgui.bundle.css', 'tgui-panel.bundle.js', 'tgui-panel.bundle.css') {
         $target = Join-Path $build "tgui/public/$asset"

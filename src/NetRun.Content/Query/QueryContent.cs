@@ -27,10 +27,9 @@ public sealed class QueryContent : IHostServiceExtension
     private const long CursorLifetimeMs = 60_000;
     private static readonly byte[] CursorKey = RandomNumberGenerator.GetBytes(32);
 
-    public JsonElement Answer(IGameNetwork game, HostCommand command, out Action? onAccepted)
+    public JsonElement Answer(IGameNetwork game, IGameSession session, HostCommand command, out Action? onAccepted)
     {
         onAccepted = null;
-        var session = game.CaptureSession();
         using var arguments = JsonDocument.Parse(command.Arguments);
         var args = arguments.RootElement;
         if (command.Command is "schema" or "state")

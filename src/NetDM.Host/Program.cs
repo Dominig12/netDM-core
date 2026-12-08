@@ -37,26 +37,28 @@ if (deployment || readinessPort.HasValue)
 // Gameplay content is composed once: every content service is an instance with its own state. The
 // composition root owns the configuration knobs and the telemetry sink, not the content itself.
 var programWrites = new StageTimer();
+// Preserve the existing location of Shell checkpoints on installations that used the shared state directory.
+var shellStateDirectory = Path.GetFullPath(builder.Configuration["NetDM:ShellStateDirectory"] ??
+    builder.Configuration.GetValue("NetDM:ResearchDirectory", "research")!);
 var content = new GameplayContent(programWrites.Record);
 content.ShellPrograms.StateBudget = Math.Clamp(
     builder.Configuration.GetValue("NetDM:ProgramStateBytes", ShellPrograms.MaxStateBytes), 256, 65_536);
 builder.Services.AddSingleton(content);
-builder.Services.AddSingleton(programWrites);
 builder.Services.AddSingleton<NetworkRuntime>();
 builder.Services.AddSingleton(_ => new PriorityWorkScheduler(new WorkSchedulerOptions(
     Workers: Math.Clamp(Environment.ProcessorCount / 2, 1, 8),
     QueueCapacity: 256,
     BudgetMillisecondsPer100Ms: 65)));
 // Modules are registered once at composition root, not in a central IPC switch.
-builder.Services.AddSingleton<IHostIpcModule, ResearchIpcModule>();
 builder.Services.AddSingleton<IHostIpcModule, NetworkLifeIpcModule>();
 builder.Services.AddSingleton<IHostIpcModule, NetRunIpcModule>();
 builder.Services.AddSingleton<HostIpcModuleRouter>();
-// Every registered feature also adds its service type to the Host delivery queue. The handlers are
-// instances of the gameplay content aggregate, so the transport never sees a static gameplay facade.
+// Each extension registers the commands it answers after routing to its provider.
 builder.Services.AddSingleton<IHostServiceExtension>(provider => provider.GetRequiredService<GameplayContent>().Diagnostics);
 builder.Services.AddSingleton<IHostServiceExtension>(provider => provider.GetRequiredService<GameplayContent>().Query);
 builder.Services.AddSingleton<IHostServiceExtension>(provider => provider.GetRequiredService<GameplayContent>().Shell);
+builder.Services.AddSingleton<IServiceContractModule, EquipmentStatusContracts>();
+builder.Services.AddSingleton<IServiceContractModule, StationDeviceContracts>();
 builder.Services.AddSingleton<GameNetworkService>();
 builder.Services.AddHostedService(provider => provider.GetRequiredService<GameNetworkService>());
 // NETRUN owns the digital state of the round and ticks on the same quantum clock as the transport.
@@ -67,8 +69,10 @@ builder.Services.AddSingleton<ISimulationClock>(provider =>
 builder.Services.AddSingleton<NetRunProjector>();
 builder.Services.AddSingleton<NetRunHostService>();
 builder.Services.AddHostedService(provider => provider.GetRequiredService<NetRunHostService>());
-builder.Services.AddSingleton<NetDM.Host.Research.ResearchHost>();
-builder.Services.AddHostedService(provider => provider.GetRequiredService<NetDM.Host.Research.ResearchHost>());
+builder.Services.AddSingleton(provider => new HostServiceWorker(provider.GetRequiredService<GameNetworkService>(),
+    content, programWrites, shellStateDirectory, provider.GetServices<IHostServiceExtension>(),
+    provider.GetRequiredService<ILogger<HostServiceWorker>>()));
+builder.Services.AddHostedService(provider => provider.GetRequiredService<HostServiceWorker>());
 builder.Services.AddSingleton<PipeHostedService>();
 builder.Services.AddHostedService(provider => provider.GetRequiredService<PipeHostedService>());
 
@@ -160,12 +164,15 @@ app.MapGet("/api/game/summary", (GameNetworkService game) =>
 app.MapGet("/api/game/status", (GameNetworkService game) => Results.Ok(game.Status()));
 app.MapGet("/api/game/netrun-metrics", (NetRunHostService netrun) => Results.Ok(netrun.Metrics()));
 
-// The round's research ledger: storages, wallets, conservation totals and journal recovery.
-app.MapGet("/api/research/status", (NetDM.Host.Research.ResearchHost research) => Results.Ok(research.Status()));
-// P10 load runs: background stage timings and program counters start over (loopback only, like the rest).
-app.MapPost("/api/research/background/reset", (NetDM.Host.Research.ResearchHost research) =>
+app.MapGet("/api/host-services/status", (HostServiceWorker hostServices) =>
 {
-    research.ResetBackgroundTimers();
+    var (background, commands, answered, lateAnswers) = hostServices.Status();
+    return Results.Ok(new { background, commands, answered, lateAnswers });
+});
+// P10 load runs: background stage timings and program counters start over (loopback only, like the rest).
+app.MapPost("/api/host-services/background/reset", (HostServiceWorker hostServices) =>
+{
+    hostServices.ResetBackgroundTimers();
     return Results.Accepted();
 });
 
@@ -269,18 +276,18 @@ app.MapGet("/api/readiness/ipc", (PipeHostedService ipc) =>
     var ready = ipc.IpcReady;
     return Results.Json(new { ready }, statusCode: ready ? 200 : 503);
 });
-// The ability to serve the game: the simulated network and durable research storage (§17.4).
-app.MapGet("/api/readiness/game", (PipeHostedService ipc) =>
-{
-    var state = ipc.GameReadiness();
-    return Results.Json(state, statusCode: state.Ready ? 200 : 503);
-});
-// The network session alone, as admission sees it. A supervisor that would stop the world watches this
-// one: research storage that cannot be written blocks research, not the round.
-app.MapGet("/api/readiness/network", (PipeHostedService ipc) =>
-{
-    var state = ipc.GameReadiness();
-    return Results.Json(state, statusCode: state.NetworkReady ? 200 : 503);
-});
+// Both readiness routes describe transport admission for the bound game world.
+app.MapGet("/api/readiness/game", (PipeHostedService ipc) => Readiness(ipc));
+app.MapGet("/api/readiness/network", (PipeHostedService ipc) => Readiness(ipc));
 
 app.Run();
+
+static IResult Readiness(PipeHostedService ipc)
+{
+    var network = ipc.NetworkStatus();
+    return Results.Json(new
+    {
+        network.Ready, networkReady = network.Ready, network.IpcReady, network.WorkersReady, network.HeartbeatFresh,
+        network.Phase, network.StreamId, network.LastFactSequence
+    }, statusCode: network.Ready ? 200 : 503);
+}

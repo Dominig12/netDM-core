@@ -19,7 +19,7 @@ namespace NetDM.Host.Transport;
 /// unbounded routing tasks. One connection never writes concurrently to its stream.
 /// </summary>
 public sealed class PipeHostedService(NetworkRuntime runtime, PriorityWorkScheduler scheduler,
-    GameNetworkService game, HostIpcModuleRouter modules, NetDM.Host.Research.ResearchHost research,
+    GameNetworkService game, HostIpcModuleRouter modules, HostServiceWorker hostServices,
     IConfiguration configuration, ILogger<PipeHostedService> log)
     : BackgroundService
 {
@@ -54,20 +54,14 @@ public sealed class PipeHostedService(NetworkRuntime runtime, PriorityWorkSchedu
     private volatile SyncState _sync = new("disconnected");
 
     public bool IpcReady => _ipcReady;
-    /// <summary>
-    /// <c>Ready</c> is the ability to serve the game (§17.4): the simulated network and durable research
-    /// storage. <c>NetworkReady</c> alone admits network work: a research journal that cannot be written
-    /// blocks research, not messages, radio or doors.
-    /// </summary>
-    public sealed record Readiness(bool Ready, bool NetworkReady, bool IpcReady, bool WorkersReady,
-        bool HeartbeatFresh, bool ResearchReady, string Research, string Phase, Guid? StreamId, string LastFactSequence);
+    public sealed record NetworkReadiness(bool Ready, bool IpcReady, bool WorkersReady,
+        bool HeartbeatFresh, string Phase, Guid? StreamId, string LastFactSequence);
 
-    public Readiness GameReadiness()
+    public NetworkReadiness NetworkStatus()
     {
         var (network, ipc, workers, heartbeat, state) = Network();
-        var storage = research.Storage();
-        return new Readiness(network && storage.Ready, network, ipc, workers, heartbeat, storage.Ready, storage.State,
-            state.Phase, state.StreamId, state.LastFactSequence.ToString(CultureInfo.InvariantCulture));
+        return new NetworkReadiness(network, ipc, workers, heartbeat, state.Phase, state.StreamId,
+            state.LastFactSequence.ToString(CultureInfo.InvariantCulture));
     }
 
     /// <summary>Admission of network work: published snapshot, recent contact from the game, living workers.</summary>
@@ -95,8 +89,8 @@ public sealed class PipeHostedService(NetworkRuntime runtime, PriorityWorkSchedu
     {
         var framed = Environment.GetEnvironmentVariable("NETDM_IPC_MODE") switch
         {
-            null or "legacy" => false,
-            "v1" => true,
+            "legacy" => false,
+            null or "v1" => true,
             _ => throw new InvalidOperationException("NETDM_IPC_MODE must be legacy or v1.")
         };
         var pipeName = Environment.GetEnvironmentVariable("NETDM_PIPE_NAME") ?? "netdm-core";
@@ -478,8 +472,8 @@ public sealed class PipeHostedService(NetworkRuntime runtime, PriorityWorkSchedu
         {
             if (fence.HasValue)
                 return new PipeResponse(request.Id, false, "already_negotiated");
-            // The application protocol version is checked before the owner, the round journal and the
-            // NETRUN round are touched. A missing minor is not "0": it never selects the development mode.
+            // Check the application protocol before acquiring the owner or changing the NETRUN round.
+            // Development mode requires an explicit protocol minor of zero.
             if (request.ProtocolMajor != IpcContract.ProtocolMajor || request.ProtocolMinor is not { } minor)
                 return new PipeResponse(request.Id, false, "unsupported_protocol");
             var staged = minor == IpcContract.ProtocolMinor;
@@ -492,12 +486,8 @@ public sealed class PipeHostedService(NetworkRuntime runtime, PriorityWorkSchedu
             if (!_gameOwner.Wait(0))
                 return new PipeResponse(request.Id, false, "owner_busy");
             fence = Guid.NewGuid();
-            // The round's research ledger survives sessions of the same round and Host restarts. The open
-            // itself runs on the background loop; this waits for it briefly so the first research command
-            // normally still finds the ledger ready, and a slow disk never holds the handshake longer.
-            research.OpenRound(round);
-            research.WaitForStorage(500);
             ownedStream = game.ResetSession().StreamId;
+            hostServices.OpenRound(round);
             modules.OpenRound(round);
             stagedProtocol = staged;
             _sync = new(staged ? "awaiting_snapshot" : "development", ownedStream);
@@ -1120,19 +1110,22 @@ public sealed class PipeHostedService(NetworkRuntime runtime, PriorityWorkSchedu
                     messageId = published.MessageId, recipients = published.Recipients, deliveries = published.Deliveries
                 });
             case "invoke":
-                // Ordinary service commands keep the idempotency-key contract. Scoped D-034 effects use
-                // invoke_effect below so a retried page cannot turn an old effect into a new one.
-                var invoked = game.Invoke(endpoint, request.Instance ?? "", request.Command ?? "",
-                    request.IdempotencyKey ?? "", request.Arguments ?? default, request.TimeoutTicks, trafficClass);
-                return Outcome(request, invoked.Status, invoked.Operation is null ? null : OperationDto(invoked.Operation));
             case "invoke_effect":
-                if (request.Intent is not (> 0 and var effectIntent) ||
-                    !Guid.TryParse(request.StreamId, out var effectStream))
-                    return Outcome(request, ServiceStatus.InvalidRequest);
-                var affected = game.InvokeScoped(effectStream, endpoint, request.Instance ?? "", request.Command ?? "",
-                    effectIntent, request.IdempotencyKey ?? "", request.Arguments ?? default,
-                    request.TimeoutTicks, trafficClass);
-                return Outcome(request, affected.Status, affected.Operation is null ? null : OperationDto(affected.Operation));
+                InvokeResult invoked;
+                if (request.Intent is not null || request.Op == "invoke_effect")
+                {
+                    if (request.Intent is not (> 0 and var effectIntent) || !Guid.TryParse(request.StreamId, out var effectStream))
+                        return Outcome(request, ServiceStatus.InvalidRequest);
+                    invoked = game.InvokeScoped(effectStream, endpoint, request.Instance ?? "", request.Command ?? "",
+                        effectIntent, request.IdempotencyKey ?? "", request.Arguments ?? default,
+                        request.TimeoutTicks, trafficClass, request.CommandAccess);
+                }
+                else
+                {
+                    invoked = game.Invoke(endpoint, request.Instance ?? "", request.Command ?? "",
+                        request.IdempotencyKey ?? "", request.Arguments ?? default, request.TimeoutTicks, trafficClass, request.CommandAccess);
+                }
+                return Outcome(request, invoked.Status, invoked.Operation is null ? null : OperationDto(invoked.Operation));
             default:
                 var scan = game.Discover(endpoint, request.ServiceType ?? "", request.ScanKey ?? "", trafficClass);
                 return Outcome(request, scan.Status, new { probes = scan.Operations.Length, operations = scan.Operations });
@@ -1309,7 +1302,7 @@ public sealed class PipeHostedService(NetworkRuntime runtime, PriorityWorkSchedu
         long OperationId = 0, string? ScanKey = null, ulong Area = 0, int? EndX = null, string? Role = null,
         string? Profile = null, string? UpdateId = null, int? AccessRange = null, string? Mount = null,
         bool? Anchored = null, long? SinceVersion = null, int? MaxNodes = null, bool? Powered = null,
-        bool? Operational = null, bool? ExecutionPowered = null, int? Intent = null);
+        bool? Operational = null, bool? ExecutionPowered = null, int? Intent = null, string? CommandAccess = null);
 
     private sealed record DeliveryAck(long DeliveryId, bool Applied, string? Reason = null, JsonElement? Result = null);
 

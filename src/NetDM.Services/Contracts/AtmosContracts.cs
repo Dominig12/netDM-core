@@ -55,5 +55,23 @@ public sealed partial class SchemaRegistry
         ], new Dictionary<string, IReadOnlyList<string>> { ["full"] = ["ticket", "sourceActive", "zoneAlarm", "changed"] }, MaxPayloadBytes: 192));
         registry.RegisterCommand("atmos.alarm", "set_alert", "atmos.alert_request", 1, "atmos.alert_result", 1);
 
+        registry.Register(new SchemaDefinition("atmos.tank_read", 1, 0,
+            [new SchemaField("reason", SchemaFieldType.Enum, true, Values: ["panel"])],
+            new Dictionary<string, IReadOnlyList<string>> { ["full"] = ["reason"] }, MaxPayloadBytes: 64));
+        registry.Register(new SchemaDefinition("atmos.tank_configuration", 1, 0,
+        [
+            new SchemaField("enabled", SchemaFieldType.Boolean, false),
+            new SchemaField("setting", SchemaFieldType.Number, false, 0, 4_500)
+        ], new Dictionary<string, IReadOnlyList<string>> { ["full"] = ["enabled", "setting"] }, MaxPayloadBytes: 96));
+        registry.Register(new SchemaDefinition("atmos.tank_state", 1, 0,
+        [
+            new SchemaField("enabled", SchemaFieldType.Boolean, true),
+            new SchemaField("setting", SchemaFieldType.Number, true, 0),
+            new SchemaField("online", SchemaFieldType.Boolean, true)
+        ], new Dictionary<string, IReadOnlyList<string>> { ["full"] = ["enabled", "setting", "online"] }, MaxPayloadBytes: 128));
+        registry.RegisterCommand("atmos.tank", "read", "atmos.tank_read", 1, "atmos.tank_state", 1,
+            transient: true);
+        registry.RegisterCommand("atmos.tank", "configure", "atmos.tank_configuration", 1, "atmos.tank_state", 1,
+            transient: true);
     }
 }

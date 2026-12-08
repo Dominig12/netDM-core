@@ -1,6 +1,7 @@
 ﻿param(
     # MetaStation and Box Station have telecomms and a message server; runtime is the small debug station.
     [ValidateSet('metastation', 'boxstation', 'runtime')] [string] $Map = 'metastation',
+    # Kept for older invocations. Observe now enables station cameras.
     [switch] $NetworkCameras,
     [int] $GamePort = 51515,
     [int] $Minutes = 240,
@@ -82,14 +83,13 @@ if ($Map -ne 'runtime') {
 Write-Host @"
 
 == Стенд netDM: карта=$Map
-Сетевые камеры: $($NetworkCameras.IsPresent)
 Подключение: DreamSeeker -> Open location -> byond://127.0.0.1:$GamePort
 Локальное подключение получает права админа. Раунд: в лобби Start Now (вкладка Server) или Ready.
 
 Что проверить:
-  Исследования (реестр Host)
-    - Консоль R&D: исследовать узел; очки сервера консоли уменьшаются один раз.
-    - ПКМ по консоли -> "Собрать очки на сервер": перевод с другого сервера сети.
+  Исследования (DM-сервер)
+    - Консоль R&D получает список и очки от сервера своей сети.
+    - После покупки общий баланс сети уменьшается один раз.
     - Диск: "Download to disk", затем "Upload disk" на другой консоли — только знания, без очков.
   Мессенджер (через серверы сообщений)
     - Два КПК: сообщение приходит один раз, "Ответ" и "Блок" работают.
@@ -97,9 +97,9 @@ Write-Host @"
     - КПК вдали от APC (космос, глухие техтоннели): отправителю приходит "not delivered".
   Радио (через телекомм)
     - Говорить в общий канал из разных отделов: слышат все.
-    - Вдали от APC гарнитура не дотягивается до телекомма; обычная рация через 2 с шлёт резерв.
+    - Вдали от APC сетевой запрос гарнитуры к телекомму не доходит.
     - Выключить приёмники телекомма: речь по подпространству никто не слышит.
-  Камеры (-NetworkCameras)
+  Камеры
     - Открыть охранную консоль, выбрать камеру в другой зоне и дождаться изображения.
     - Обесточить АПЦ камеры, дождаться помех, затем вернуть питание.
   Админ: вкладка Debug -> "netDM Topology" рисует сеть; строки состояния netDM в логе мира.
@@ -108,5 +108,4 @@ Write-Host @"
 Остановка: Ctrl+C или файл $BuildDirectory\netdm-stand.stop
 "@
 pwsh -NoProfile -File scripts\start-bluemoon-stand.ps1 -BuildDirectory $BuildDirectory -BridgeDll $BridgeDll -GamePort $GamePort `
-    -Minutes $Minutes -DreamDaemon $dreamDaemon `
-    -NetworkCameras:$($NetworkCameras.IsPresent)
+    -Minutes $Minutes -DreamDaemon $dreamDaemon

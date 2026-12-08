@@ -54,6 +54,8 @@ internal static class Program
             AgentTests.Run();
         if (Matches("ability"))
             AbilityTests.Run();
+        if (Matches("device"))
+            StationDeviceCatalogTests.Run();
         if (Matches("defender"))
             DefenderTests.Run();
         AlertTests.Run();

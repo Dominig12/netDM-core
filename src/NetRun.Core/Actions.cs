@@ -83,7 +83,8 @@ public sealed record ActionContext(
     CorrelationId Correlation,
     long IssuedAtMilliseconds,
     HostId OriginHost = default,
-    long OperatorSession = 0);
+    long OperatorSession = 0,
+    string? CommandAccess = null);
 
 public readonly record struct ActionRequest(
     PrincipalId Principal,
@@ -98,7 +99,8 @@ public readonly record struct ActionRequest(
     /// <summary>The controlling generation of that identity. An older generation may not act (LIFE-001).</summary>
     ulong ControlGeneration = 0,
     HostId OriginHost = default,
-    long OperatorSession = 0);
+    long OperatorSession = 0,
+    string? CommandAccess = null);
 
 public enum ActionStatus : byte
 {
@@ -532,7 +534,7 @@ public sealed class ActionPipeline(
         var operationId = new OperationId(++_nextOperation);
         var origin = request.OriginHost.IsNone ? request.ExecutionHost : request.OriginHost;
         var context = new ActionContext(operationId, request.Principal, request.ExecutionHost, request.TargetHost,
-            request.Entity, request.Process, request.Correlation, now, origin, request.OperatorSession);
+            request.Entity, request.Process, request.Correlation, now, origin, request.OperatorSession, request.CommandAccess);
 
         // Validate before the cooldown: a wrong target or missing service is the real reason an attempt
         // cannot work, and reporting "cooldown" instead would hide it (SVC-001, §6.4).

@@ -70,6 +70,7 @@ public static class IpcContract
         "netrun_program",
         "netrun_program_stop",
         "netrun_revoke",
+        "netrun_service",
         "netrun_state",
         "netrun_view",
         "network_life",
@@ -77,17 +78,6 @@ public static class IpcContract
         "packet_receipts",
         "packet_send",
         "publish",
-        "research_boost",
-        "research_catalog",
-        "research_debit",
-        "research_effects",
-        "research_grant",
-        "research_import",
-        "research_income",
-        "research_knowledge",
-        "research_replicate",
-        "research_state",
-        "research_storage",
         "service_register",
         "snapshot_begin",
         "snapshot_chunk",
@@ -209,6 +199,7 @@ public static class IpcOperations
     public const string NetrunProgram = "netrun_program";
     public const string NetrunProgramStop = "netrun_program_stop";
     public const string NetrunRevoke = "netrun_revoke";
+    public const string NetrunService = "netrun_service";
     public const string NetrunState = "netrun_state";
     public const string NetrunView = "netrun_view";
     public const string NetworkLife = "network_life";
@@ -217,17 +208,6 @@ public static class IpcOperations
     public const string PacketSend = "packet_send";
     public const string Publish = "publish";
     public const string ReceiptPage = "receipt_page";
-    public const string ResearchBoost = "research_boost";
-    public const string ResearchCatalog = "research_catalog";
-    public const string ResearchDebit = "research_debit";
-    public const string ResearchEffects = "research_effects";
-    public const string ResearchGrant = "research_grant";
-    public const string ResearchImport = "research_import";
-    public const string ResearchIncome = "research_income";
-    public const string ResearchKnowledge = "research_knowledge";
-    public const string ResearchReplicate = "research_replicate";
-    public const string ResearchState = "research_state";
-    public const string ResearchStorage = "research_storage";
     public const string ServiceRegister = "service_register";
     public const string SnapshotBegin = "snapshot_begin";
     public const string SnapshotChunk = "snapshot_chunk";

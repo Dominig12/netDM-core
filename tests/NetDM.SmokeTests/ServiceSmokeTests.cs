@@ -24,6 +24,7 @@ static class ServiceSmokeTests
         CheckCommands();
         CheckLostAcknowledgement();
         CheckTrustedPresentation();
+        CheckOperatorCatalogueRoute();
         CheckOperationReclamation();
         CheckScopedEffectIntents();
         CheckScopedEffectSenders();
@@ -33,6 +34,7 @@ static class ServiceSmokeTests
         CheckPoliciesAndDiscovery();
         CheckTelemetrySnapshot();
         CheckHostProvidedCommands();
+        CheckHostCommandLifetime();
         CheckMessenger();
         CheckDirectoryQuery();
         Console.WriteLine("P2 service foundation, P4 telemetry snapshot, P7 messenger and P10 directory query checks passed.");
@@ -142,10 +144,12 @@ static class ServiceSmokeTests
         var isolated = new SchemaRegistry();
         foreach (var module in SchemaRegistry.BuiltinContractModules)
             module.Register(isolated);
-        Check(SchemaRegistry.BuiltinContractModules.Count >= 10, "every built-in domain is a module");
-        Check(isolated.FindCommand("machine.door", "set_state") is not null && isolated.Find("atmos.sample", 1) is not null &&
-            isolated.FindCommand("network.shell", "run") is not null,
-            "the built-in modules register the stable protocol on their own");
+        foreach (var (service, command) in new[] {
+            ("atmos.telemetry", "sample"), ("machine.door", "set_state"), ("camera.access", "acquire"),
+            ("research.server", "research"), ("pda.messenger", "deliver"), ("network.diagnostics", "link_state"),
+            ("network.query", "jobs"), ("network.shell", "run") })
+            Check(isolated.FindCommand(service, command) is not null, $"built-in module declares {service}/{command}");
+        Check(isolated.Find("directory.descriptor", 1) is not null, "directory module declares its descriptor");
     }
 
     private sealed class ExampleFeatureContracts : IServiceContractModule
@@ -287,7 +291,6 @@ static class ServiceSmokeTests
         stand.Settle();
         var rejection = Inbox(stand, "pda-a", "result").Single(item => item.OperationId != 0 && item.Outcome == "rejected_by_world");
         Check(rejection.Reason == "offline", "the sender learns the server is off");
-        CheckRadioUplink();
         CheckDoorControl();
     }
 
@@ -343,45 +346,14 @@ static class ServiceSmokeTests
     }
 
     /// <summary>
-    /// P8 uplink: a speaker's radio hands a transmission to a telecomms receiver over the network. Only
-    /// the context ID and the frequency travel; a receiver out of reach gets nothing.
-    /// </summary>
-    private static void CheckRadioUplink()
-    {
-        var stand = new Stand(new ServiceRuntimeOptions());
-        var services = stand.Services;
-        var headset = new EndpointKey("radio-1", 1);
-        var receiver = new EndpointKey("rx-1", 1);
-        var far = new EndpointKey("rx-2", 1);
-        Check(services.AttachEndpoint(headset, new NodeId(1)) == ServiceStatus.Ok && services.AttachEndpoint(receiver, new NodeId(3)) == ServiceStatus.Ok &&
-            services.AttachEndpoint(far, new NodeId(4)) == ServiceStatus.Ok, "attach the radio and the receivers");
-        foreach (var (rx, instance) in new[] { (receiver, "rx.1"), (far, "rx.2") })
-            Check(services.RegisterService(rx, instance, "radio.receiver", "radio.uplink", 1, 0) == ServiceStatus.Ok, "register receiver");
-        Check(services.Invoke(headset, "rx.1", "uplink", "r-1.1", Json("""{"id":"r-1","frequency":"text"}"""), 20,
-            PacketTrafficClass.Interactive).Status == ServiceStatus.InvalidPayload, "the frequency is a number");
-        Check(services.Invoke(headset, "rx.1", "uplink", "r-1.1", Json("""{"id":"r-1","frequency":1459}"""), 20,
-            PacketTrafficClass.Interactive).Status == ServiceStatus.Ok, "uplink to the reachable receiver");
-        var lost = services.Invoke(headset, "rx.2", "uplink", "r-1.2", Json("""{"id":"r-1","frequency":1459}"""), 20,
-            PacketTrafficClass.Interactive);
-        stand.Settle();
-        var arrived = Inbox(stand, "rx-1", "command").Single();
-        Check(arrived.Payload!.Value.GetProperty("frequency").GetInt32() == 1459, "the receiver gets the context and frequency");
-        Check(services.Acknowledge(arrived.DeliveryId, true, null, Json("""{"id":"r-1","state":"relayed"}""")).Status == ServiceStatus.Ok,
-            "the receiver relays it");
-        stand.Settle();
-        Check(Inbox(stand, "radio-1", "result").Single().Payload!.Value.GetProperty("state").GetString() == "relayed",
-            "the radio learns the receiver took it");
-        Check(services.Operation(headset, lost.Operation!.OperationId).Operation!.Outcome == CommandOutcome.NotApplied &&
-            Inbox(stand, "rx-2", "command").Length == 0, "a receiver out of reach gets nothing");
-    }
-
-    /// <summary>
-    /// P5: a research server's state lives in the Host. Its command still travels the route to the
-    /// server's node; there the Host takes it instead of a DM inbox and answers with a result leg.
+    /// Simulates a mixed-provider service. The test makes the Host take one command after it reaches
+    /// the device's node and send the reply over a result leg. Another command stays in the DM inbox.
     /// </summary>
     private static void CheckHostProvidedCommands()
     {
-        var stand = new Stand(new ServiceRuntimeOptions(HostProvidedTypes: ["research.server"]));
+        var schemas = SchemaRegistry.CreateDefault();
+        schemas.RegisterCommand("research.server", "diagnose", "research.status_request", 1, "research.status", 1);
+        var stand = new Stand(new ServiceRuntimeOptions(HostProvidedCommands: [("research.server", "research")]), schemas);
         var services = stand.Services;
         var console = new EndpointKey("rdconsole-1", 1);
         var server = new EndpointKey("rdserver-1", 1);
@@ -422,6 +394,67 @@ static class ServiceSmokeTests
         stand.Settle();
         Check(services.TakeHostCommands(8) is [{ IdempotencyKey: "purchase-key" }],
             "scope: the provider receives the original business key");
+
+        Check(services.Invoke(console, "research.srv1", "diagnose", "diagnose-1", Json("{}"), 30,
+            PacketTrafficClass.Interactive).Status == ServiceStatus.Ok, "diagnostics request accepted on the same service");
+        stand.Settle();
+        Check(services.TakeHostCommands(8).Length == 0 &&
+            Inbox(stand, "rdserver-1", "command") is [{ Instance: "research.srv1", Command: "diagnose" }],
+            "DM receives its own command even when the Host answers other commands of that service");
+    }
+
+    private static void CheckHostCommandLifetime()
+    {
+        var stand = new Stand(new ServiceRuntimeOptions(MaxHostCommands: 1, AckTimeoutTicks: 10,
+            HostProvidedTypes: ["machine.control"]));
+        var services = stand.Services;
+        var console = new EndpointKey("host-console", 1);
+        var device = new EndpointKey("host-device", 1);
+        Check(services.AttachEndpoint(console, new NodeId(1)) == ServiceStatus.Ok &&
+            services.AttachEndpoint(device, new NodeId(3)) == ServiceStatus.Ok &&
+            services.RegisterService(device, "host.power", "machine.control", "machine.power_state", 1, 0) == ServiceStatus.Ok,
+            "attach the Host queue fixture");
+
+        long Send(string key)
+        {
+            var request = services.Invoke(console, "host.power", "set_power", key, PowerOn, 30, PacketTrafficClass.Interactive);
+            Check(request.Status == ServiceStatus.Ok, "request admitted to the transport");
+            stand.Settle();
+            return request.Operation!.OperationId;
+        }
+
+        var expired = Send("expires-in-queue");
+        stand.Advance(31);
+        services.Advance();
+        Check(services.Operation(console, expired).Operation is { Outcome: CommandOutcome.NotApplied, OutcomeReason: "deadline" },
+            "an unclaimed Host command expires without an effect or a waiting worker");
+
+        var revoked = Send("domain-changed");
+        Check(services.AttachEndpoint(console, new NodeId(1), "visitor") == ServiceStatus.Ok &&
+            services.TakeHostCommands(1).Length == 0 &&
+            services.Operation(console, revoked).Operation is { Outcome: CommandOutcome.NotApplied, OutcomeReason: "access_revoked" },
+            "Host queue checks endpoint policy at handoff");
+        Check(services.AttachEndpoint(console, new NodeId(1)) == ServiceStatus.Ok, "restore station domain");
+
+        var issued = Send("missing-host-ack");
+        var command = services.TakeHostCommands(1).Single();
+        var busy = Send("queue-full");
+        Check(services.Operation(console, busy).Operation is { Outcome: CommandOutcome.NotApplied, OutcomeReason: "provider_busy" },
+            "a command handed to the worker still occupies its slot");
+        stand.Advance(41);
+        services.Advance();
+        Check(services.Operation(console, issued).Operation is { Outcome: CommandOutcome.Unknown, OutcomeReason: "ack_timeout" } &&
+            services.Acknowledge(command.DeliveryId, true, null, StateOn).Status == ServiceStatus.Duplicate,
+            "an abandoned Host command expires without guessing its effect or accepting a late ACK");
+        var recovered = Send("after-timeout");
+        var next = services.TakeHostCommands(1).Single();
+        Check(next.IdempotencyKey == "after-timeout", "the next command can use the recovered slot");
+        Check(services.Acknowledge(next.DeliveryId, true, null, StateOn).Status == ServiceStatus.Ok &&
+            services.Acknowledge(next.DeliveryId, false, "refused") is { Status: ServiceStatus.Duplicate, Delivery.State: DeliveryState.Applied },
+            "a repeated Host ACK preserves the first outcome");
+        stand.Settle();
+        Check(Inbox(stand, console.Id, "result") is [{ OperationId: var reply, Producer: "host-device" }] && reply == recovered,
+            "the caller receives exactly one result from the provider");
     }
 
     private static readonly JsonElement PowerOn = Json("""{"on":true}""");
@@ -551,6 +584,46 @@ static class ServiceSmokeTests
     /// zero items and NotApplied; revocation after presentation suppresses replay but accepts the original ACK.
     /// A lost ACK becomes Unknown, and a settled outcome never changes later.
     /// </summary>
+    private static void CheckOperatorCatalogueRoute()
+    {
+        var stand = new Stand();
+        var services = stand.Services;
+        var terminal = new EndpointKey("catalogue-operator", 1);
+        var alarm = new EndpointKey("catalogue-alarm", 1);
+        Check(services.AttachEndpoint(terminal, new NodeId(1)) == ServiceStatus.Ok &&
+            services.AttachEndpoint(alarm, new NodeId(3)) == ServiceStatus.Ok, "catalogue: attach operator and alarm");
+        Check(services.RegisterService(alarm, "alarm.catalogue", "atmos.alarm", "atmos.alarm_state", 1, 0) ==
+            ServiceStatus.Ok, "catalogue: register the ordinary device service");
+        var permit = new TrustedCommandPermit("catalogue-actor", new NodeId(2), new NodeId(3), stand.Tick + 50, 7)
+        {
+            CatalogueCommand = true, Provider = alarm, CommandAccess = "id:24"
+        };
+        var accepted = services.InvokeTrusted(terminal, "alarm.catalogue", "read", "catalogue-read",
+            Json("""{"reason":"inspect"}"""), permit);
+        Check(accepted is { Status: ServiceStatus.Ok, Operation: not null }, "catalogue: accept the public typed command");
+        var request = services.TakeSubmissions(1).Single();
+        Check(request.From == new NodeId(2) && request.To == new NodeId(3), "catalogue: request starts at the presence");
+        stand.Submit(request);
+        stand.Settle();
+        var delivered = Inbox(stand, alarm.Id, "command").Single();
+        Check(delivered is { OperatorSession: 7, CommandAccess: "id:24" } && delivered.Producer == terminal.Id,
+            "catalogue: the device gets the original credential and the real producer");
+        var sample = Json("""{"pressureKPa":101.3,"temperatureK":293.15,"danger":0,"alarm":false}""");
+        Check(services.Acknowledge(delivered.DeliveryId, true, null, sample).Status == ServiceStatus.Ok,
+            "catalogue: the device answers");
+        var reply = services.TakeSubmissions(1).Single();
+        Check(reply.From == new NodeId(3) && reply.To == new NodeId(2), "catalogue: the result takes the reverse route");
+        var operation = accepted.Operation!.OperationId;
+        Check(services.ShellResultPayload(terminal, operation, 7) is null, "catalogue: an in-flight reply is unreadable");
+        stand.Submit(reply);
+        stand.Settle();
+        Check(services.Acknowledge(Inbox(stand, terminal.Id, "result").Single().DeliveryId, true, null).Status == ServiceStatus.Ok,
+            "catalogue: the requester acknowledges the returned result");
+        Check(services.ShellResultPayload(terminal, operation, 7) is not null &&
+            services.ShellResultPayload(terminal, operation, 8) is null &&
+            services.ShellResultPayload(terminal, operation) is null, "catalogue: only the issuing session reads its result");
+    }
+
     private static void CheckTrustedPresentation()
     {
         var stand = new Stand();
@@ -563,6 +636,11 @@ static class ServiceSmokeTests
             ServiceStatus.Ok, "trusted: register door");
         var stateOpen = Json("""{"state":"open"}""");
         var stateResult = Json("""{"state":"open","changed":true}""");
+
+        var staleProvider = new TrustedCommandPermit("trusted-actor", new NodeId(1), new NodeId(3),
+            stand.Tick + 1_000, 1) { Provider = door with { Generation = 2 } };
+        Check(services.InvokeTrusted(operatorEndpoint, "door-trusted", "netrun_control", "trusted-stale-provider",
+            stateOpen, staleProvider).Status == ServiceStatus.StaleGeneration, "trusted: a matching node cannot replace the expected endpoint");
 
         // Revoke before the first page: the transport delivered it, but Poll cannot present it.
         var earlyPermit = new TrustedCommandPermit("trusted-actor", new NodeId(1), new NodeId(3),
@@ -1187,7 +1265,7 @@ static class ServiceSmokeTests
         public readonly RadioPacketTransport Packets;
         public readonly ServiceRuntime Services;
 
-        public Stand(ServiceRuntimeOptions? options = null)
+        public Stand(ServiceRuntimeOptions? options = null, SchemaRegistry? schemas = null)
         {
             Medium = new SharedMediumNetwork(new NetworkRuntime(), searchMode: SharedRadioSearchMode.AStarDense);
             Medium.ApplyExternalTopology(
@@ -1200,7 +1278,7 @@ static class ServiceSmokeTests
                 new TopologyChange(TopologyOperation.Connect, new NodeId(1), new NodeId(2)),
                 new TopologyChange(TopologyOperation.Connect, new NodeId(2), new NodeId(3))
             ]);
-            Services = new ServiceRuntime(Schemas, () => Tick, options);
+            Services = new ServiceRuntime(schemas ?? Schemas, () => Tick, options);
             Packets = new RadioPacketTransport(Medium, new PacketTransportOptions(Capacity: 256), Services.OnTransportReceipt);
         }
 

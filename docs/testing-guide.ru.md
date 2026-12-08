@@ -21,7 +21,9 @@ pwsh -File scripts\setup-bluemoon-stand.ps1
 3. Экспортирует игру в `TestResults\p1\game-src`, если этой папки ещё нет.
 4. Ставит пакеты TGUI.
 
-Если в игре появились новые файлы вне списка `deploy/bluemoon/Export-Source.ps1`, удалите `TestResults\p1\game-src` и запустите setup снова.
+Новые локальные исходники игры и ресурсы TGUI добавляйте в `deploy/bluemoon/worktree-sources.txt`. Свежий экспорт и повторная сборка DMB читают один список. После смены базового коммита игры создайте экспорт в новом каталоге.
+
+Для исходника, удалённого в рабочем дереве, укажите путь с префиксом `-`. При синхронизации его копия из базового архива удаляется, а путь попадает в `removedSources`. Восстановление исходника в checkout вернёт его в экспорт.
 
 Мост собирается портативным toolchain без Visual Studio: `pwsh -File native\byond\build.ps1 -Destination TestResults\p3-bridge`. Первый запуск скачивает MinGW-w64 в `native\byond\toolchain` и проверяет SHA-256; дальше сборка идёт офлайн. Docker-вариант остаётся: `pwsh -File scripts\build-bridge-mingw.ps1 -Destination TestResults\p3-bridge`.
 
@@ -103,7 +105,7 @@ pwsh -File scripts\test-bluemoon-unit.ps1 -BuildDirectory TestResults\p1\game-sr
 | `area_map/messenger_shadow`, `area_map/messenger_authoritative` | мессенджер КПК |
 | `area_map/radio_shadow`, `area_map/radio_uplink` | радио и подпространство |
 | `area_map/door_shadow` | кнопки дверей |
-| `area_map/research_shadow`, `research_authoritative`, `research_p6`, `research_authoritative/outbox` | исследования, очки, диски, outbox |
+| `research_authoritative`, `research_p6`, `research_authoritative/outbox` | чтение и покупка через сервер DM, общий баланс нескольких серверов одного techweb, защита от повторной покупки |
 | `verb_proc_ids` | лимит ID процедур verbs |
 
 Режимы мира переключаются ключами: `-ResearchMode authoritative`, `-MessengerMode authoritative`, `-RadioMode authoritative`. По умолчанию `shadow`; тесты authoritative включают нужный режим сами. Ключ `-NoObserve` запускает мир без netDM, это проверка обратной совместимости. `-TimeoutMinutes 40` даёт больше времени медленной машине.
@@ -239,9 +241,9 @@ Invoke-RestMethod "$h/api/health"
 Invoke-RestMethod "$h/api/readiness/game"; Invoke-RestMethod "$h/api/readiness/network"
 Invoke-RestMethod "$h/api/game/summary"
 Invoke-RestMethod "$h/api/game/map?z=2&limit=200&outer=true"
-Invoke-RestMethod "$h/api/research/status"
+Invoke-RestMethod "$h/api/host-services/status"
 Invoke-RestMethod "$h/api/scheduler"; Invoke-RestMethod "$h/api/metrics"
-Invoke-RestMethod -Method Post "$h/api/research/background/reset"     # обнулить счётчики фоновых стадий перед замером
+Invoke-RestMethod -Method Post "$h/api/host-services/background/reset"     # обнулить счётчики фоновых стадий перед замером
 ```
 
 Обсерватория Host открывается в браузере по адресу `http://127.0.0.1:<порт>/`.

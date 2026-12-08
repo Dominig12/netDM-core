@@ -20,7 +20,8 @@ public sealed record NetworkToolActor(
     EndpointKey? Publisher = null,
     EndpointKey? ResidentProvider = null,
     string? ResidentInstance = null,
-    NodeId? ResidentNode = null);
+    NodeId? ResidentNode = null,
+    string? CommandAccess = null);
 
 /// <summary>
 /// Data-only action request. The same command can be produced by the shell, a device
@@ -52,6 +53,24 @@ public sealed record NetworkToolResult(
 /// </summary>
 public sealed class NetworkInteractionTools(ServiceRuntime services)
 {
+    /// <summary>Sends one typed NETRUN request through the netDM transport.</summary>
+    public InvokeResult Send(NetworkToolActor actor, NetworkToolRequest request, int? timeoutTicks = null,
+        long? intent = null, TrustedCommandPermit? permit = null)
+    {
+        if (permit is not null)
+            return services.InvokeTrusted(actor.Principal, request.Target, request.Command, request.Key, request.Payload, permit);
+        if (intent is { } sequence)
+            return services.InvokeScoped(actor.Principal, request.Target, request.Command, sequence, request.Key,
+                request.Payload, timeoutTicks, request.Traffic, actor.CommandAccess);
+        if (actor.ResidentProvider is { } host)
+            return actor.ResidentInstance is { Length: > 0 } instance && actor.ResidentNode is { } node
+                ? services.InvokeFrom(actor.Principal, host, instance, node, request.Target, request.Command,
+                    request.Key, request.Payload, timeoutTicks, request.Traffic, actor.CommandAccess)
+                : new InvokeResult(ServiceStatus.InvalidRequest, null);
+        return services.Invoke(actor.Principal, request.Target, request.Command, request.Key,
+            request.Payload, timeoutTicks, request.Traffic, actor.CommandAccess);
+    }
+
     public NetworkToolResult Execute(NetworkToolActor actor, NetworkToolRequest request)
     {
         ArgumentNullException.ThrowIfNull(actor);
@@ -68,15 +87,7 @@ public sealed class NetworkInteractionTools(ServiceRuntime services)
                 if (!ServiceNames.IsValid(request.Command) || !ServiceNames.IsValid(request.Key) ||
                     request.Payload.ValueKind != JsonValueKind.Object)
                     return new(ServiceStatus.InvalidRequest);
-                // The existing ServiceRuntime origin fence validates the resident shell
-                // on admission and presentation; moving the presence cannot grant rights.
-                var invocation = actor.ResidentProvider is { } host
-                    ? actor.ResidentInstance is { Length: > 0 } instance && actor.ResidentNode is { } node
-                        ? services.InvokeFrom(actor.Principal, host, instance, node,
-                            request.Target, request.Command, request.Key, request.Payload, null, request.Traffic)
-                        : new InvokeResult(ServiceStatus.InvalidRequest, null)
-                    : services.Invoke(actor.Principal, request.Target, request.Command, request.Key,
-                        request.Payload, null, request.Traffic);
+                var invocation = Send(actor, request);
                 return new(invocation.Status, Operation: invocation.Operation?.OperationId ?? 0);
             }
             case NetworkToolKind.Watch:

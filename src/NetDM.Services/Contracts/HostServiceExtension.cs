@@ -13,5 +13,8 @@ public interface IHostServiceExtension
 {
     string ServiceType { get; }
 
-    JsonElement Answer(IGameNetwork game, HostCommand command, out Action? onAccepted);
+    /// <summary>Commands implemented by this extension. Null means the entire service.</summary>
+    IReadOnlyList<string>? Commands => null;
+
+    JsonElement Answer(IGameNetwork game, IGameSession session, HostCommand command, out Action? onAccepted);
 }

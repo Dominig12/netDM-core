@@ -39,12 +39,13 @@ public sealed class ShellCommandService : IHostServiceExtension
     /// may <c>publish</c> speak for the device's shell service. Null for a line another endpoint asked for.</param>
     /// <param name="InvocationHost">A resident presence's shell endpoint for the physical origin of commands.</param>
     internal sealed record Scope(EndpointKey Initiator, string Instance, NodeId Origin, long? DeliveryId, string KeyPrefix,
-        EndpointKey? Publisher = null, EndpointKey? InvocationHost = null);
+        EndpointKey? Publisher = null, EndpointKey? InvocationHost = null, string? CommandAccess = null,
+        IReadOnlyDictionary<string, string>? DeviceServices = null, long? OperatorSession = null,
+        Func<NetworkToolRequest, NetworkToolResult>? InvokeDevice = null);
 
-    public JsonElement Answer(IGameNetwork game, HostCommand command, out Action? onAccepted)
+    public JsonElement Answer(IGameNetwork game, IGameSession session, HostCommand command, out Action? onAccepted)
     {
         onAccepted = null;
-        var session = game.CaptureSession();
         using var arguments = JsonDocument.Parse(command.Arguments);
         if (_space.TryAnswer(game, session, this, command, arguments.RootElement, out var reply, out var applied))
         {
@@ -55,13 +56,24 @@ public sealed class ShellCommandService : IHostServiceExtension
             return _programs.Answer(session, command, arguments.RootElement, out onAccepted);
         var scope = new Scope(command.InitiatorKey, command.Instance, command.ProviderNode, command.DeliveryId,
             $"{ActionKeyNamespace}.{command.DeliveryId.ToString(CultureInfo.InvariantCulture)}",
-            command.InitiatorKey == command.ProviderKey ? command.ProviderKey : null);
+            command.InitiatorKey == command.ProviderKey ? command.ProviderKey : null, CommandAccess: command.CommandAccess);
         var source = new Source(game, session, scope, _space, _programs.List);
         var sink = new Sink(session, scope);
         var result = command.Command == "run_script"
             ? NetShell.RunScript(arguments.RootElement.GetProperty("source").GetString()!, source, Limits, sink)
             : NetShell.Run(arguments.RootElement.GetProperty("line").GetString()!, source, Limits, sink);
         return Output(result);
+    }
+
+    /// <summary>Runs API, invoke and result against the services on one NETRUN host.</summary>
+    public JsonElement RunDeviceLine(IGameNetwork game, IGameSession session, EndpointKey endpoint, NodeId origin,
+        long operatorSession, string line, string keyPrefix, IReadOnlyDictionary<string, string> deviceServices,
+        Func<NetworkToolRequest, NetworkToolResult> invoke)
+    {
+        var scope = new Scope(endpoint, "", origin, null, keyPrefix,
+            DeviceServices: deviceServices, OperatorSession: operatorSession, InvokeDevice: invoke);
+        return Output(NetShell.Run(line, new Source(game, session, scope, _space, _programs.List),
+            Limits, new Sink(session, scope)));
     }
 
     /// <summary>A line's result as <c>shell.output</c>.</summary>
@@ -139,11 +151,12 @@ public sealed class ShellCommandService : IHostServiceExtension
         private readonly NetworkInteractionTools _tools = new(session.Services);
         private readonly NetworkToolActor _actor = new(command.Initiator, command.Publisher,
             command.InvocationHost, command.InvocationHost is null ? null : command.Instance,
-            command.InvocationHost is null ? null : command.Origin);
+            command.InvocationHost is null ? null : command.Origin, command.CommandAccess);
         private int _ordinal;
         public List<ShellRecord> Results { get; } = [];
 
-        public bool Knows(string name) => name is "invoke" or "publish" or "watch" or "unwatch";
+        public bool Knows(string name) => name == "invoke" ||
+            (command.DeviceServices is null && name is ("publish" or "watch" or "unwatch"));
 
         internal static string? Validate(string name, ShellArguments arguments, bool piped)
         {
@@ -173,6 +186,11 @@ public sealed class ShellCommandService : IHostServiceExtension
 
         public IReadOnlyList<ShellRecord>? Act(string name, IReadOnlyList<ShellRecord>? input, ShellArguments arguments, out string? error)
         {
+            if (command.DeviceServices is not null && input is not null)
+            {
+                error = "invoke <instance> <command> [name=value…]";
+                return null;
+            }
             error = Validate(name, arguments, input is not null);
             if (error is not null)
                 return null;
@@ -252,8 +270,8 @@ public sealed class ShellCommandService : IHostServiceExtension
                 }
                 var payload = JsonSerializer.SerializeToElement(arguments.Named);
                 var keyForAction = $"{_keyPrefix}.{(_ordinal++).ToString(CultureInfo.InvariantCulture)}";
-                var outcome = _tools.Execute(_actor, new NetworkToolRequest(NetworkToolKind.Invoke,
-                    instance, verb, keyForAction, payload));
+                var request = new NetworkToolRequest(NetworkToolKind.Invoke, instance, verb, keyForAction, payload);
+                var outcome = command.InvokeDevice is { } invoke ? invoke(request) : _tools.Execute(_actor, request);
                 done.Add(Record(("instance", instance), ("command", verb),
                     ("status", outcome.Status == ServiceStatus.Ok ? "sent" : ServiceNames.Code(outcome.Status)),
                     ("operation", outcome.Operation > 0 ? outcome.Operation.ToString(CultureInfo.InvariantCulture) : "")));
@@ -423,9 +441,19 @@ public sealed class ShellCommandService : IHostServiceExtension
             var type = arguments.Positional is [string wanted, ..] ? wanted : null;
             var commandName = arguments.Positional is [_, string wantedCommand] ? wantedCommand : null;
             var registry = session.Services.Schemas;
+            var deviceServices = command.DeviceServices;
+            bool Available(CommandDefinition definition) =>
+                deviceServices is null || session.Services.IsDeviceCatalogueCommand(definition);
+            IEnumerable<string> NamesFor(string service) => registry.CommandNames(service)
+                .Where(name => registry.FindCommand(service, name) is { } definition && Available(definition));
+            if (type is not null && deviceServices is not null && !deviceServices.ContainsKey(type))
+            {
+                error = $"у выбранного хоста нет сервиса {type}";
+                return [];
+            }
             if (type is not null && commandName is not null)
             {
-                if (registry.FindCommand(type, commandName) is not { } definition)
+                if (registry.FindCommand(type, commandName) is not { } definition || !Available(definition))
                 {
                     error = $"у сервиса {type} нет команды {commandName}";
                     return [];
@@ -437,7 +465,7 @@ public sealed class ShellCommandService : IHostServiceExtension
             }
             if (type is not null)
             {
-                return registry.CommandNames(type).Select(name =>
+                return NamesFor(type).Select(name =>
                 {
                     var definition = registry.FindCommand(type, name);
                     return Record(("type", type), ("command", name),
@@ -447,6 +475,10 @@ public sealed class ShellCommandService : IHostServiceExtension
                         ("transient", definition?.Transient == true ? "yes" : "no"));
                 }).ToArray();
             }
+            if (deviceServices is not null)
+                return deviceServices.Keys.Order(StringComparer.Ordinal)
+                    .Select(service => Record(("type", service), ("instances", 1L),
+                        ("commands", string.Join(", ", NamesFor(service))))).ToArray();
             var slice = command.DeliveryId is { } delivery
                 ? session.Services.QueryDirectory(delivery, null, null, DirectoryCandidates)?.Slice
                 : session.Services.QueryDirectory(command.Initiator, null, null, DirectoryCandidates);
@@ -488,6 +520,11 @@ public sealed class ShellCommandService : IHostServiceExtension
 
         public IReadOnlyList<ShellRecord>? Read(string name, ShellArguments arguments, int maxRecords, out string? error)
         {
+            if (command.DeviceServices is not null && name is not ("api" or "result"))
+            {
+                error = null;
+                return null;
+            }
             error = Validate(name, arguments);
             if (error is not null)
             {
@@ -518,8 +555,12 @@ public sealed class ShellCommandService : IHostServiceExtension
             {
                 case "result":
                     var id = (long)arguments.Positional[0];
-                    if (session.Services.ShellResultPayload(command.Initiator, id) is not { } result)
-                        return Fail("Нет доставленного результата. Проверьте jobs и номер операции.", out error);
+                    if (command.DeviceServices is { } allowed &&
+                        (session.Services.Operation(command.Initiator, id).Operation is not { } operation ||
+                         !allowed.Values.Contains(operation.Instance, StringComparer.Ordinal)))
+                        return Fail("Нет результата для выбранного устройства.", out error);
+                    if (session.Services.ShellResultPayload(command.Initiator, id, command.OperatorSession) is not { } result)
+                        return Fail("Нет доставленного результата. Проверьте номер операции.", out error);
                     return [new ShellRecord(result.EnumerateObject().ToDictionary(field => field.Name, field => field.Value.ValueKind switch
                     {
                         JsonValueKind.True => (object)true,

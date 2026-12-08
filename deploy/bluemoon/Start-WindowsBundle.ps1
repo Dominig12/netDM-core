@@ -1,6 +1,4 @@
 param(
-    # P13: opt-in network life layer (population seeding on the world and on the Host).
-    [switch] $NetworkLife,
     [ValidateRange(1, 65535)] [int] $GamePort = 1337,
     [ValidateRange(1, 65535)] [int] $HostPort = 5087,
     [ValidateRange(1, 65535)] [int] $DatabasePort = 3307,
@@ -155,25 +153,14 @@ try {
 
     $env:NETDM_IPC_MODE = 'v1'
     $env:NETDM_PIPE_NAME = 'bluemoon-' + [Guid]::NewGuid().ToString('N')
-    $env:NETDM_OBSERVE = '1'
-    if ($NetworkLife)
-    {
-        $env:NETDM_NET_LIFE = '1'
-        $env:NETDM_NET_IMMERSION = '1'
-    }
     $env:NETDM_SERVER_ID = $ServerId
     $env:NETDM_BUNDLE_STOP_FILE = 'data/.netdm-stop-' + [Guid]::NewGuid().ToString('N')
     $gameStopPath = Join-Path $game $env:NETDM_BUNDLE_STOP_FILE
-    # Support artifact: which opt-in switches reached this launcher.
-    [IO.File]::WriteAllText((Join-Path $state 'env.txt'), (@("NETDM_OBSERVE=" + $env:NETDM_OBSERVE, "NETDM_NET_LIFE=" + $env:NETDM_NET_LIFE, "NETDM_NET_IMMERSION=" + $env:NETDM_NET_IMMERSION, "NetDM__NetLife=" + $env:NetDM__NetLife) -join [Environment]::NewLine) + [Environment]::NewLine)
+    [IO.File]::WriteAllText((Join-Path $state 'env.txt'), "NETDM_IPC_MODE=$($env:NETDM_IPC_MODE)$([Environment]::NewLine)")
     $env:NetDM__HttpPort = "$HostPort"
     $env:NetDM__Deployment = 'true'
-    # The round's research journal lives with the instance state, not with the Host binaries.
+    # Keep Shell checkpoints and legacy journals in the instance state directory.
     $env:NetDM__ResearchDirectory = Join-Path $state 'research'
-    # P13: the network life layer is opt-in; the launcher maps the single environment switch for both sides.
-    if (!$env:NetDM__NetLife) {
-        $env:NetDM__NetLife = if ($env:NETDM_NET_LIFE -eq '1') { '1' } else { '0' }
-    }
     $base ="http://127.0.0.1:$HostPort"
     $netdm = Start-Host
     $daemon = Start-OwnedProcess (Join-Path $PSScriptRoot 'runtime/byond/bin/dd.exe') @(
@@ -181,7 +168,6 @@ try {
     ) $game 'game'
     $deadline = [DateTime]::UtcNow.AddSeconds($StartupTimeoutSeconds)
     $lastStream = $null
-    $lastStorage = $null
     $hostRestarts = [Collections.Generic.Queue[DateTime]]::new()
     while (!(Test-Path -LiteralPath $stopRequest) -and !$daemon.HasExited -and !$database.HasExited) {
         if ($netdm.HasExited) {
@@ -199,24 +185,15 @@ try {
             $netdm = Start-Host
             $deadline = [DateTime]::UtcNow.AddSeconds($StartupTimeoutSeconds)
         }
-        # The world is watched by its network session. Research storage that cannot be written blocks
-        # research only: the round goes on, and the operator is told once per change.
         $readiness = $null
         try { $readiness = Invoke-RestMethod "$base/api/readiness/network" -TimeoutSec 1 } catch { }
-        if ($readiness -and $readiness.networkReady -and $readiness.research -ne $lastStorage) {
-            if ($readiness.research -ne 'ready') {
-                Write-Warning "Research storage is '$($readiness.research)': research is blocked until it recovers. See state/host logs."
-            }
-            elseif ($lastStorage) { Write-Host 'Research storage is ready again.' }
-            $lastStorage = $readiness.research
-        }
         if ($readiness -and $readiness.networkReady) {
             if ($lastStream -ne $readiness.streamId -or !(Test-Path -LiteralPath $runStatus)) {
                 $lastStream = $readiness.streamId
                 [ordered]@{ daemonPid = $daemon.Id; hostPid = $netdm.Id; dbPid = $database.Id; streamId = $lastStream
                     gamePort = $GamePort; hostPort = $HostPort; databasePort = $DatabasePort; schema = $revision } |
                     ConvertTo-Json | Set-Content -LiteralPath $runStatus -Encoding Ascii
-                Write-Host "BlueMoon Observe ready at $base (DreamDaemon $($daemon.Id))."
+                Write-Host "BlueMoon NETRUN ready at $base (DreamDaemon $($daemon.Id))."
             }
             $deadline = [DateTime]::UtcNow.AddSeconds($StartupTimeoutSeconds)
         }

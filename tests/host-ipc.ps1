@@ -20,7 +20,6 @@ $launch.Environment['NetDM__ResearchDirectory'] = Join-Path $work 'research'
 # A small program state budget, so the budget check needs no large world.
 $launch.Environment['NetDM__ProgramStateBytes'] = '1200'
 # P13 network life: the population is opt-in, so the test enables it explicitly.
-$launch.Environment['NetDM__NetLife'] = '1'
 # The test checks the refusal a silent world earns, so it keeps a short window (product default is 30 s).
 $launch.Environment['NetDM__HeartbeatFreshnessSeconds'] = '5'
 # The first phase exercises the explicit framed 1.0 development mode; the default-mode matrix below
@@ -105,7 +104,7 @@ function Invoke-Request([hashtable] $Fields, [string] $Sequence) {
 }
 
 # ---- Default Host: exact staged 1.2; 1.1, 1.0 and missing fields are rejected before any
-# round journal, owner or stream is created. The development allowance is tested on the main Host.
+# owner or stream is created. The development allowance is tested on the main Host.
 $defaultWork = [IO.Directory]::CreateTempSubdirectory('netdm-ipc-default-').FullName
 $defaultPipe = 'netdm-default-' + [guid]::NewGuid().ToString('N')
 $defaultSocket = Join-Path $defaultWork 'core.sock'
@@ -157,8 +156,6 @@ try {
         }
         finally { $probe.Dispose() }
     }
-    $journal = Join-Path $defaultResearch ("research-{0}.journal" -f ([guid]$defaultHello.roundEpoch).ToString('N'))
-    Assert-True (-not (Test-Path -LiteralPath $journal)) 'a rejected hello opens no round journal'
     $probe = Open-NamedStream $defaultPipe $defaultSocket
     try {
         Send-Frame $probe $defaultHello
@@ -323,8 +320,6 @@ try {
         Assert-True ((Read-Frame $visitor).error -ceq 'unsupported_protocol') 'an old staged client cannot enter a live 1.2 round'
     }
     finally { $visitor.Dispose(); $visitor = $null }
-    $oldStagedJournal = Join-Path $work 'research' "research-$(([guid]$oldStagedHello.roundEpoch).ToString('N')).journal"
-    Assert-True (-not (Test-Path -LiteralPath $oldStagedJournal)) 'the obsolete client does not open another round'
     $ownerStats = Invoke-Request @{ op = 'game_stats' } '11'
     Assert-True ($ownerStats.ok -and $ownerStats.streamId -ceq $published.streamId -and $ownerStats.game.nodes -eq 2) 'candidate and deltas stay published after the rejected hello'
     $readiness = Get-GameReadiness
@@ -765,155 +760,27 @@ try {
     Assert-True (-not (Send-Devices '14' @($anchoredFixed)).ok) 'a removed device ID is never reused in the stream'
     Assert-True ((Invoke-Next @{ op = 'heartbeat'; snapshotId = 'svc'; factSequence = '13' }).ok) 'heartbeat after devices'
 
-    # P5: a research server's storage lives in the Host ledger. DM reports the catalog, the server and
-    # its income; a console buys over the network. A killed Host replays the round's journal, and the
-    # retried purchase returns its recorded answer instead of spending again.
-    $general = 'General Research'
-    $catalogNodes = @(
-        @{ id = 'base'; prereqs = @(); designs = @('rdconsole'); costs = @{ $general = 0 }; starting = 1 }
-        @{ id = 'engineering'; prereqs = @('base'); designs = @('welder'); costs = @{ $general = 300 }; starting = 0 }
-        @{ id = 'advanced'; prereqs = @('engineering'); designs = @('drill'); costs = @{ $general = 500 } }
-    )
-    function Send-Catalog {
-        $first = Invoke-Next @{ op = 'research_catalog'; payload = @{ catalog = 'cat-1'; chunk = 0; chunks = 2; pointTypes = @($general)
-            nodes = @($catalogNodes[0], $catalogNodes[1]) } }
-        Assert-True ($first.ok -and $first.result.next -eq 1) 'catalog chunk accepted'
-        return Invoke-Next @{ op = 'research_catalog'; payload = @{ catalog = 'cat-1'; chunk = 1; chunks = 2; pointTypes = @($general)
-            nodes = @($catalogNodes[2]) } }
-    }
-    function Get-Storage([string] $Id) { return (Invoke-Next @{ op = 'research_state'; payload = @{ storage = $Id } }).result }
-    function Wait-Research([string] $Recipient) {
-        for ($poll = 0; $poll -lt 40; $poll++) {
-            $page = (Invoke-Next @{ op = 'delivery_poll'; afterSequence = '0'; limit = 16 }).result
-            $found = $page.items | Where-Object { $_.recipient -ceq $Recipient -and $_.kind -ceq 'result' -and $_.command -ceq 'research' } |
-                Select-Object -First 1
-            if ($null -ne $found) { return $found }
-            Start-Sleep -Milliseconds 100
-        }
-        return $null
-    }
-    $income = @{ op = 'research_income'; payload = @{ interval = '10'; grants = @(@{ storage = 'srv1'; generation = '1'; points = @{ $general = '400000' } }) } }
-    $register = @{ op = 'research_storage'; payload = @{ storage = 'srv1'; generation = '1'; domain = 'station'; action = 'register' } }
-    Assert-True ((Invoke-Next $register.Clone()).error -ceq 'catalog_unavailable') 'a server needs the catalog'
-    $catalog = Send-Catalog
-    Assert-True ($catalog.ok -and $catalog.result.status -ceq 'ok' -and $catalog.result.nodes -eq 3 -and $catalog.result.hash.Length -eq 64) 'catalog installed'
-    $registered = Invoke-Next $register.Clone()
-    Assert-True ($registered.ok -and $registered.result.storage.unlocked -eq 1) 'research server storage registered'
-    Assert-True ((Invoke-Next $income.Clone()).result.statuses[0] -ceq 'ok') 'income of one interval'
-    Assert-True ((Invoke-Next $income.Clone()).result.statuses[0] -ceq 'duplicate') 'an interval pays once'
-    $serverEndpoint = @{ endpoint = 'rdserver-1'; generation = '1' }
-    Assert-True ((Invoke-Next (@{ op = 'endpoint_attach'; a = '3' } + $serverEndpoint)).ok) 'attach research server'
-    $researchService = @{ op = 'service_register'; instance = 'research.srv1'; serviceType = 'research.server'; schema = 'research.status'; major = 1; minor = 0 }
-    Assert-True ((Invoke-Next ($researchService + $serverEndpoint)).ok) 'register research server service'
-    Assert-True ((Invoke-Next @{ op = 'heartbeat'; snapshotId = 'svc'; factSequence = '13' }).ok) 'heartbeat before purchase'
-    $purchaseStream = $session.streamId
-    $buy = @{ op = 'invoke_effect'; instance = 'research.srv1'; command = 'research'; idempotencyKey = 'buy-1'; intent = 1
-        arguments = @{ node = 'engineering'; quote = 300; revision = 1 }; trafficClass = 1; timeoutTicks = 60 }
-    Assert-True ((Invoke-Next ($buy + $console)).ok) 'scoped purchase sent from the console'
-    $bought = Wait-Research 'console-1'
-    Assert-True ($null -ne $bought -and $bought.payload.outcome -ceq 'researched' -and $bought.payload.available -eq 100 -and
-        $bought.producer -ceq 'rdserver-1') 'the server answers over the network'
-    # Leave this result unacknowledged before changing the stream.
-    $storage = Get-Storage 'srv1'
-    Assert-True ($storage.available[$general] -eq 100 -and $storage.revision -eq 2 -and $storage.unlocked -eq 2) 'the purchase spent the server wallet'
-    $state = (Invoke-Next @{ op = 'research_state'; payload = @{} }).result
-    Assert-True ($state.totals.balanced -and $state.totals.minted[$general] -eq 400 -and $state.totals.spent[$general] -eq 300) 'ledger totals balance'
-    # The purchase owes the world one effect (unlock for machines, bounty, log); reading the outbox settles nothing.
-    $owed = (Invoke-Next @{ op = 'research_effects'; payload = @{ max = 8 } }).result
-    Assert-True ($owed.pending -eq 1 -and @($owed.effects).Count -eq 1 -and $owed.effects[0].id -ceq 'srv1/buy-1' -and
-        $owed.effects[0].kind -ceq 'researched' -and $owed.effects[0].storage -ceq 'srv1' -and $owed.effects[0].op -ceq 'buy-1' -and
-        $owed.effects[0].node -ceq 'engineering' -and $owed.effects[0].price -eq 300) 'the purchase carries its world effect'
-    Assert-True ((Invoke-Next @{ op = 'research_effects'; payload = @{} }).result.pending -eq 1) 'reading the outbox settles nothing'
-
-    function Publish-ResearchSnapshot([string] $Snapshot, [string] $FactSequence = '0') {
-        Assert-True ((Invoke-Next @{ op = 'snapshot_begin'; snapshotId = $Snapshot; profile = 'apc_map'
-            chunkCount = 1; factCount = $mapFacts.Count; factSequence = $FactSequence }).ok) 'research resync begin'
-        Assert-True ((Invoke-Next @{ op = 'snapshot_chunk'; snapshotId = $Snapshot; chunkIndex = 0; factsJson = $chain; digest = $chainDigest }).ok) 'research resync chunk'
-        Assert-True ((Invoke-Next @{ op = 'snapshot_commit'; snapshotId = $Snapshot; digest = (Get-Digest $chainDigest) }).ok) 'research resync commit'
-        $ready = Invoke-Next @{ op = 'snapshot_ready'; snapshotId = $Snapshot; factSequence = $FactSequence }
-        Assert-True ($ready.ok -and $ready.streamId -cne $session.streamId) 'research resync publishes a new stream'
-        $session['streamId'] = $ready.streamId
-        Assert-True ((Invoke-Next (@{ op = 'endpoint_attach'; a = '1' } + $console)).ok) 'console reattaches'
-        Assert-True ((Invoke-Next (@{ op = 'endpoint_attach'; a = '3' } + $serverEndpoint)).ok) 'research server reattaches'
-        Assert-True ((Invoke-Next ($researchService + $serverEndpoint)).ok) 'research service registers in the new stream'
-        Assert-True ((Invoke-Next @{ op = 'heartbeat'; snapshotId = $Snapshot; factSequence = $FactSequence }).ok) 'heartbeat before research retry'
-    }
-    function Confirm-ResearchRetry([string] $Context) {
-        $admitted = Invoke-Next ($buy + $console)
-        Assert-True ($admitted.ok -and $admitted.result.status -ceq 'ok') "$Context admits the intent in its new transport scope"
-        $retried = Wait-Research $console.endpoint
-        Assert-True ($null -ne $retried -and $retried.operationId -ceq $admitted.result.value.operationId -and
-            $retried.payload.outcome -ceq $bought.payload.outcome -and $retried.payload.node -ceq $bought.payload.node -and
-            $retried.payload.available -eq $bought.payload.available -and $retried.payload.revision -eq $bought.payload.revision -and
-            $retried.payload.price -eq $bought.payload.price) "$Context returns the original purchase receipt"
-        Assert-True ((Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $retried.deliveryId; applied = $true }) }).ok) 'research retry ACKed'
-        $after = Get-Storage 'srv1'
-        $totals = (Invoke-Next @{ op = 'research_state'; payload = @{} }).result.totals
-        Assert-True ($after.available[$general] -eq 100 -and $after.revision -eq 2 -and $after.unlocked -eq 2 -and
-            $totals.balanced -and $totals.spent[$general] -eq 300) "$Context has one debit and one unlock"
-        $effects = (Invoke-Next @{ op = 'research_effects'; payload = @{} }).result
-        Assert-True ($effects.pending -eq 1 -and @($effects.effects).Count -eq 1 -and
-            $effects.effects[0].id -ceq $owed.effects[0].id) "$Context preserves the single outbox effect"
-    }
-
-    Publish-ResearchSnapshot 'svc-rotation' '13'
-    $staleBuy = $buy + $console + @{ streamId = $purchaseStream }
-    Assert-True ((Invoke-Request $staleBuy "$($script:seq + 1)").error -ceq 'stream_changed') 'the old stream cannot replay the purchase'
-    Confirm-ResearchRetry 'stream rotation'
-
-    # The Host process dies; the same round reconnects and replays the journal.
-
+    # Start a separate round for the Shell checkpoint and restart scenarios.
     $owner.Dispose()
     $owner = $null
-    $hostProcess.Kill($true)
-    $hostProcess.WaitForExit()
-    $hostProcess.Dispose()
-    $hostProcess = [Diagnostics.Process]::Start($launch)
+    $shellHello = $hello.Clone()
+    $shellHello.roundEpoch = [guid]::NewGuid().ToString()
     for ($attempt = 0; $attempt -lt 100 -and $null -eq $owner; $attempt++) {
-        try {
-            $owner = Open-Stream
-            Send-Frame $owner $hello
-            $session = Read-Frame $owner
-            if (-not $session.ok) { $owner.Dispose(); $owner = $null; Start-Sleep -Milliseconds 50 }
-        }
-        catch {
-            if ($null -ne $owner) { $owner.Dispose(); $owner = $null }
-            if ($hostProcess.HasExited) { throw }
-            Start-Sleep -Milliseconds 50
-        }
+        $owner = Open-Stream
+        Send-Frame $owner $shellHello
+        $session = Read-Frame $owner
+        if (-not $session.ok) { $owner.Dispose(); $owner = $null; Start-Sleep -Milliseconds 50 }
     }
-    Assert-True ($null -ne $owner -and $session.ok) 'restarted Host accepts the same round'
+    Assert-True ($null -ne $owner -and $session.ok) 'the Host accepts the Shell test round'
     $script:seq = 0
-    $recovered = (Invoke-Next @{ op = 'research_state'; payload = @{} }).result
-    Assert-True ($recovered.recoveredEntries -eq 6 -and $recovered.truncatedBytes -eq 0 -and -not $recovered.catalogInstalled -and
-        $recovered.catalog -ceq $catalog.result.hash -and $recovered.journalFormat -eq 2) 'journal replayed after the Host died'
-    Assert-True ((Get-Storage 'srv1').available[$general] -eq 100) 'the server wallet survives the restart'
-    $owedAgain = (Invoke-Next @{ op = 'research_effects'; payload = @{} }).result
-    Assert-True ($owedAgain.pending -eq 1 -and $owedAgain.effects[0].id -ceq 'srv1/buy-1' -and $owedAgain.effects[0].price -eq 300) 'the unsettled effect survives the Host under the same ID'
-    $catalogAgain = Send-Catalog
-    Assert-True ($catalogAgain.ok -and $catalogAgain.result.status -ceq 'duplicate') 'the recorded catalog is accepted again'
-    Assert-True ((Invoke-Next $income.Clone()).result.statuses[0] -ceq 'duplicate') 'a recorded interval is not paid again'
-    Publish-ResearchSnapshot 'svc2'
-    Confirm-ResearchRetry 'Host restart'
-    $more = @{ op = 'invoke'; instance = 'research.srv1'; command = 'research'; idempotencyKey = 'buy-2'
-        arguments = @{ node = 'advanced'; quote = 500 }; trafficClass = 1; timeoutTicks = 60 }
-    Assert-True ((Invoke-Next ($more + $console)).ok) 'second purchase sent'
-    $poor = Wait-Research 'console-1'
-    Assert-True ($null -ne $poor -and $poor.payload.outcome -ceq 'insufficient_points' -and $poor.payload.price -eq 500) 'a balance check needs real points'
-    # The retried purchase and the refusal added no obligation. DM settles the one effect; a repeated
-    # settlement (its reply was lost) changes nothing, and the next Host session still knows it.
-    $settle = @{ op = 'research_effects'; payload = @{ settle = @(@{ id = 'srv1/buy-1'; result = 'paid' }) } }
-    $settled = (Invoke-Next $settle.Clone()).result
-    Assert-True ($settled.settled -eq 1 -and $settled.pending -eq 0 -and @($settled.effects).Count -eq 0) 'the effect is settled once; retry and refusal owe nothing'
-    $repeated = Invoke-Next $settle.Clone()
-    Assert-True ($repeated.ok -and $repeated.result.settled -eq 0 -and $repeated.result.pending -eq 0) 'a repeated settlement changes nothing'
-    Assert-True ((Invoke-Next @{ op = 'research_effects'; payload = @{ settle = @(@{ id = 'srv1/buy-1'; result = 'not a code' }) } }).error -ceq 'invalid_request') 'a malformed settlement is refused'
-    $state = (Invoke-Next @{ op = 'research_state'; payload = @{} }).result
-    Assert-True ($state.effects.pending -eq 0 -and $state.effects.settled.paid -eq 1) 'the settlement is part of the ledger state'
-    Write-Host 'NETDM_SCOPED_RESEARCH_RECEIPT_PASS'
+    Assert-True ((Invoke-Next @{ op = 'snapshot_begin'; snapshotId = 'svc3'; profile = 'apc_map'
+        chunkCount = 1; factCount = $mapFacts.Count; factSequence = '0' }).ok) 'Shell round begin'
+    Assert-True ((Invoke-Next @{ op = 'snapshot_chunk'; snapshotId = 'svc3'; chunkIndex = 0; factsJson = $chain; digest = $chainDigest }).ok) 'Shell round chunk'
+    Assert-True ((Invoke-Next @{ op = 'snapshot_commit'; snapshotId = 'svc3'; digest = (Get-Digest $chainDigest) }).ok) 'Shell round commit'
+    $ready = Invoke-Next @{ op = 'snapshot_ready'; snapshotId = 'svc3'; factSequence = '0' }
+    Assert-True ($ready.ok) 'Shell round ready'
+    $session['streamId'] = $ready.streamId
 
-    # P6: a second server of the same domain. Points move only by transfer (reserve on the source, the
-    # authorization travels to the destination and commits once); knowledge moves by sync; disks hold knowledge.
     function Wait-Result([string] $Recipient, [string] $Command) {
         for ($poll = 0; $poll -lt 40; $poll++) {
             $page = (Invoke-Next @{ op = 'delivery_poll'; afterSequence = '0'; limit = 32 }).result
@@ -927,157 +794,53 @@ try {
         }
         return $null
     }
-    $second = @{ endpoint = 'rdserver-2'; generation = '1' }
-    Assert-True ((Invoke-Next @{ op = 'research_storage'; payload = @{ storage = 'srv2'; generation = '1'; domain = 'station'; action = 'register' } }).ok) 'second storage'
-    Assert-True ((Invoke-Next (@{ op = 'endpoint_attach'; a = '2' } + $second)).ok) 'attach second server'
-    Assert-True ((Invoke-Next (@{ op = 'service_register'; instance = 'research.srv2'; serviceType = 'research.server'; schema = 'research.status'; major = 1; minor = 0 } + $second)).ok) 'register second server'
-    Assert-True ((Invoke-Next @{ op = 'heartbeat'; snapshotId = 'svc2'; factSequence = '0' }).ok) 'heartbeat before transfer'
-    $out = @{ op = 'invoke'; instance = 'research.srv1'; command = 'transfer_out'; idempotencyKey = 'tr-1-out'
-        arguments = @{ transfer = 'tr-1'; to = 'srv2'; amount = 40 }; trafficClass = 1; timeoutTicks = 60 }
-    Assert-True ((Invoke-Next ($out + $console)).ok) 'transfer requested from the console'
-    $reserved = Wait-Result 'console-1' 'transfer_out'
-    Assert-True ($null -ne $reserved -and $reserved.payload.state -ceq 'reserved' -and $reserved.payload.available -eq 60) 'the source reserves into escrow'
-    $state = (Invoke-Next @{ op = 'research_state'; payload = @{ scope = 'all' } }).result
-    Assert-True ($state.totals.escrow[$general] -eq 40 -and $state.totals.balanced) 'escrow is part of the balance'
-    $authorization = @{ op = 'invoke'; instance = 'research.srv2'; command = 'transfer_in'; idempotencyKey = 'tr-1-in'
-        arguments = @{ transfer = 'tr-1'; from = 'srv1'; amount = 40 }; trafficClass = 1; timeoutTicks = 60 }
-    Assert-True ((Invoke-Next ($authorization + $serverEndpoint)).ok) 'the authorization leaves the source'
-    $committed = Wait-Result 'rdserver-1' 'transfer_in'
-    Assert-True ($null -ne $committed -and $committed.payload.state -ceq 'committed' -and $committed.payload.available -eq 40) 'the destination commits'
-    $retry = $authorization.Clone()
-    $retry.idempotencyKey = 'tr-1-in-retry'
-    Assert-True ((Invoke-Next ($retry + $serverEndpoint)).ok) 'the source retries a lost answer'
-    $again = Wait-Result 'rdserver-1' 'transfer_in'
-    Assert-True ($null -ne $again -and $again.payload.state -ceq 'committed' -and (Get-Storage 'srv2').available[$general] -eq 40) 'a retried authorization commits nothing twice'
-    $forged = $authorization.Clone()
-    $forged.idempotencyKey = 'tr-1-forged'
-    $forged.arguments = @{ transfer = 'tr-1'; from = 'srv1'; amount = 400 }
-    Assert-True ((Invoke-Next ($forged + $serverEndpoint)).ok) 'forged amount sent'
-    Assert-True ((Wait-Result 'rdserver-1' 'transfer_in').payload.reason -ceq 'mismatch') 'an authorization is only its own transfer'
 
-    $pull = @{ op = 'invoke'; instance = 'research.srv1'; command = 'sync'; idempotencyKey = 'sync-1'; arguments = @{ since = 0 }; trafficClass = 1; timeoutTicks = 60 }
-    Assert-True ((Invoke-Next ($pull + $second)).ok) 'the second server pulls the first'
-    $delta = Wait-Result 'rdserver-2' 'sync'
-    Assert-True ($null -ne $delta -and ($delta.payload.nodes -split ',') -contains 'engineering' -and -not $delta.payload.more) 'knowledge crosses the network'
-    $replicated = Invoke-Next @{ op = 'research_replicate'; payload = @{ storage = 'srv2'; generation = '1'; peer = 'srv1'; upto = "$($delta.payload.upto)"
-        nodes = @($delta.payload.nodes -split ','); boosts = @{ scope = 0 } } }
-    Assert-True (-not $replicated.ok -and $replicated.error -ceq 'unknown_node') 'replicated content must be catalog knowledge'
-    $replicated = Invoke-Next @{ op = 'research_replicate'; payload = @{ storage = 'srv2'; generation = '1'; peer = 'srv1'; upto = "$($delta.payload.upto)"
-        nodes = @($delta.payload.nodes -split ',') } }
-    Assert-True ($replicated.ok -and $replicated.result.added -eq 1 -and (Get-Storage 'srv2').unlocked -eq 2 -and
-        (Get-Storage 'srv2').available[$general] -eq 40) 'sync teaches knowledge, never points'
-
-    # The world reads what a server knows from the server's own log, in bounded pages, whatever brought it there.
-    $log = (Invoke-Next @{ op = 'research_knowledge'; payload = @{ storage = 'srv2'; since = '0'; max = 1 } }).result
-    Assert-True (@($log.nodes).Count -eq 1 -and $log.nodes[0] -ceq 'base' -and $log.more) 'a server knowledge log is read in bounded pages'
-    $rest = (Invoke-Next @{ op = 'research_knowledge'; payload = @{ storage = 'srv2'; since = $log.upto } }).result
-    Assert-True (@($rest.nodes) -ccontains 'engineering' -and -not $rest.more -and $rest.upto -ceq (Get-Storage 'srv2').knowledge) 'the log ends at the knowledge of the storage'
-    Assert-True (@((Invoke-Next @{ op = 'research_knowledge'; payload = @{ storage = 'srv2'; since = $rest.upto } }).result.nodes).Count -eq 0) 'a log read to its end has nothing more'
-    Assert-True ((Invoke-Next @{ op = 'research_knowledge'; payload = @{ storage = 'nowhere'; since = '0' } }).error -ceq 'storage_unavailable') 'no log without a storage'
-
-    $backup = @{ op = 'invoke'; instance = 'research.srv1'; command = 'backup'; idempotencyKey = 'disk-1-w'; arguments = @{ disk = 'disk-1' }; trafficClass = 1; timeoutTicks = 60 }
-    Assert-True ((Invoke-Next ($backup + $console)).ok) 'backup requested'
-    Assert-True ((Wait-Result 'console-1' 'backup').payload.state -ceq 'written') 'the disk holds the knowledge'
-    $restore = @{ op = 'invoke'; instance = 'research.srv2'; command = 'restore'; idempotencyKey = 'disk-1-r'; arguments = @{ disk = 'disk-1' }; trafficClass = 1; timeoutTicks = 60 }
-    Assert-True ((Invoke-Next ($restore + $console)).ok) 'restore requested'
-    $restored = Wait-Result 'console-1' 'restore'
-    Assert-True ($restored.payload.state -ceq 'restored' -and $restored.payload.nodes -eq 0 -and (Get-Storage 'srv2').available[$general] -eq 40) 'a restore adds no points'
-    $state = (Invoke-Next @{ op = 'research_state'; payload = @{ scope = 'all' } }).result
-    Assert-True ($state.totals.balanced -and $state.totals.escrow[$general] -eq 0 -and $state.transfers[0].state -ceq 'committed') 'the transfer is closed and the ledger balanced'
-
-    # 17.4: durable research storage is a signal of game readiness, never of network admission. Storage
-    # that cannot take a write blocks research only, and comes back without a Host restart.
-    $script:snapshot = 'svc2'
-    function Wait-Storage([string] $State) {
-        $probe = $null
-        for ($poll = 0; $poll -lt 150; $poll++) {
-            Assert-True ((Invoke-Next @{ op = 'heartbeat'; snapshotId = $script:snapshot; factSequence = '0' }).ok) 'heartbeat while watching storage'
-            $probe = Get-GameReadiness
-            if ($probe.Body.research -ceq $State) { return $probe }
-            Start-Sleep -Milliseconds 200
-        }
-        return $probe
-    }
-    function Read-Storage([string] $Id) {
-        for ($poll = 0; $poll -lt 50; $poll++) {
-            $reply = Invoke-Next @{ op = 'research_state'; payload = @{ storage = $Id } }
-            if ($reply.ok) { return $reply.result }
-            Start-Sleep -Milliseconds 100
-        }
-        throw "Failed: research state of $Id is readable"
-    }
-    $steady = Wait-Storage 'ready'
-    Assert-True ($steady.Status -eq 200 -and $steady.Body.ready -and $steady.Body.networkReady -and $steady.Body.researchReady) 'an open journal is part of game readiness'
-    $reward = @{ op = 'research_grant'; payload = @{ storage = 'srv1'; generation = '1'; source = 'analyzer-1'; kind = 'deconstruct'; points = @{ $general = '5000' } } }
-    if ($IsWindows) {
-        # A byte-range lock held through another handle refuses the write itself (mandatory on Windows only).
-        $journal = Join-Path $work 'research' "research-$(([guid]$hello.roundEpoch).ToString('N')).journal"
-        $before = [long](Read-Storage 'srv1').available[$general] # 64-bit values travel as text.
-        $blocker = [IO.FileStream]::new($journal, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
-        try {
-            $blocker.Lock($blocker.Length, [long]::MaxValue - $blocker.Length)
-            $refused = Invoke-Next $reward.Clone()
-            Assert-True (-not $refused.ok -and $refused.error -ceq 'journal_failed') "a refused journal write fails the operation: $($refused | ConvertTo-Json -Compress)"
-            $faulted = Wait-Storage 'faulted'
-            Assert-True ($faulted.Status -eq 503 -and -not $faulted.Body.ready -and -not $faulted.Body.researchReady -and
-                $faulted.Body.networkReady -and $faulted.Body.phase -ceq 'ready') "a journal that cannot be written makes the game unready: $($faulted.Body | ConvertTo-Json -Compress)"
-            Assert-True ((Invoke-Next @{ op = 'packet_send'; a = '1'; b = '2'; bytes = 96; requestId = 'storage-fault' }).ok) 'the network admits work without research storage'
-            $again = Invoke-Next $reward.Clone()
-            Assert-True (-not $again.ok -and $again.error -cin @('journal_failed', 'catalog_unavailable', 'research_unavailable')) "research writes stay refused: $($again.error)"
-            Assert-True ((Read-Storage 'srv1').available[$general] -eq $before) 'the refused reward changed nothing'
-            Start-Sleep -Milliseconds 1500
-            Assert-True ((Wait-Storage 'faulted').Status -eq 503) 'a retry against the same fault does not report ready'
-        }
-        finally { $blocker.Dispose() }
-        $restored = Wait-Storage 'ready'
-        Assert-True ($restored.Status -eq 200 -and $restored.Body.ready) "the journal is replayed once the device takes writes: $($restored.Body | ConvertTo-Json -Compress)"
-        Assert-True ((Send-Catalog).result.status -ceq 'duplicate') 'the replayed ledger takes its catalog again'
-        Assert-True ((Read-Storage 'srv1').available[$general] -eq $before) 'the replayed ledger holds what the disk held'
-        $retried = Invoke-Next $reward.Clone()
-        Assert-True ($retried.ok -and $retried.result.status -ceq 'ok' -and (Read-Storage 'srv1').available[$general] -eq $before + 5) 'the refused reward is retried under its ID'
-        Assert-True ((Invoke-Next $reward.Clone()).result.status -ceq 'duplicate' -and (Read-Storage 'srv1').available[$general] -eq $before + 5) 'and is paid once'
-        $state = (Invoke-Next @{ op = 'research_state'; payload = @{} }).result
-        Assert-True ($state.storage -ceq 'ready' -and $state.recoveries -ge 1 -and $state.totals.balanced -and -not $state.faulted) 'the recovery is part of the ledger status'
-    }
-
-    # A round whose journal cannot be opened: the session and the network come up, research stays blocked
-    # until the path is usable. A directory in the journal's place refuses the open on every platform.
-    $owner.Dispose()
-    $owner = $null
-    $blockedHello = $hello.Clone()
-    $blockedHello.roundEpoch = [guid]::NewGuid().ToString()
-    $blockedJournal = Join-Path $work 'research' "research-$(([guid]$blockedHello.roundEpoch).ToString('N')).journal"
-    $null = New-Item -ItemType Directory -Path $blockedJournal
-    for ($attempt = 0; $attempt -lt 100 -and $null -eq $owner; $attempt++) {
-        $owner = Open-Stream
-        Send-Frame $owner $blockedHello
-        $session = Read-Frame $owner
-        if (-not $session.ok) { $owner.Dispose(); $owner = $null; Start-Sleep -Milliseconds 50 }
-    }
-    Assert-True ($null -ne $owner -and $session.ok) 'a round with an unusable journal still gets its session'
-    $script:seq = 0
-    Assert-True ((Invoke-Next @{ op = 'snapshot_begin'; snapshotId = 'svc3'; profile = 'apc_map'
-        chunkCount = 1; factCount = $mapFacts.Count; factSequence = '0' }).ok) 'blocked round begin'
-    Assert-True ((Invoke-Next @{ op = 'snapshot_chunk'; snapshotId = 'svc3'; chunkIndex = 0; factsJson = $chain; digest = $chainDigest }).ok) 'blocked round chunk'
-    Assert-True ((Invoke-Next @{ op = 'snapshot_commit'; snapshotId = 'svc3'; digest = (Get-Digest $chainDigest) }).ok) 'blocked round commit'
-    $ready = Invoke-Next @{ op = 'snapshot_ready'; snapshotId = 'svc3'; factSequence = '0' }
-    Assert-True ($ready.ok) 'blocked round ready'
-    $session['streamId'] = $ready.streamId
-    $script:snapshot = 'svc3'
-    $blocked = Wait-Storage 'unavailable'
-    Assert-True ($blocked.Status -eq 503 -and -not $blocked.Body.ready -and $blocked.Body.networkReady -and $blocked.Body.phase -ceq 'ready') "a journal that cannot be opened makes the game unready: $($blocked.Body | ConvertTo-Json -Compress)"
-    Assert-True ((Invoke-Next $register.Clone()).error -ceq 'research_unavailable') 'research is refused without its journal'
-    $network = Invoke-WebRequest "http://127.0.0.1:$httpPort/api/readiness/network" -SkipHttpErrorCheck -TimeoutSec 5
-    Assert-True ([int]$network.StatusCode -eq 200 -and ($network.Content | ConvertFrom-Json).research -ceq 'unavailable') 'network readiness does not wait for research storage'
-    Assert-True ((Invoke-Next @{ op = 'packet_send'; a = '1'; b = '2'; bytes = 96; requestId = 'storage-blocked' }).ok) 'the network admits work without the journal'
-    Remove-Item -LiteralPath $blockedJournal
-    $opened = Wait-Storage 'ready'
-    Assert-True ($opened.Status -eq 200 -and $opened.Body.ready) "the journal opens once its path is usable: $($opened.Body | ConvertTo-Json -Compress)"
-    $fresh = Send-Catalog
-    Assert-True ($fresh.ok -and $fresh.result.status -ceq 'ok') 'the new round binds its catalog'
-    Assert-True ((Invoke-Next $register.Clone()).ok) 'and registers its server'
-    Assert-True ((Invoke-Next @{ op = 'research_state'; payload = @{} }).result.recoveries -ge 1) 'the late open counts as a recovery'
-    Write-Host 'NETDM_RESEARCH_STORAGE_RECOVERY_PASS'
+    # A research command now reaches the DM endpoint. The Host only routes the device's reply.
+    $rd = @{ endpoint = 'rdserver-1'; generation = '1' }
+    $rdConsole = @{ endpoint = 'rdconsole-1'; generation = '1' }
+    Assert-True ((Invoke-Next (@{ op = 'endpoint_attach'; a = '3' } + $rd)).ok) 'attach the R&D server'
+    Assert-True ((Invoke-Next (@{ op = 'endpoint_attach'; a = '1' } + $rdConsole)).ok) 'attach the R&D console'
+    Assert-True ((Invoke-Next (@{ op = 'service_register'; instance = 'research.srv1'; serviceType = 'research.server'
+        schema = 'station.research_state'; major = 1 } + $rd)).ok) 'register the R&D server'
+    Assert-True ((Invoke-Next (@{ op = 'invoke'; instance = 'research.srv1'; command = 'diagnose'
+        idempotencyKey = 'rnd-sample'; arguments = @{ reason = 'inspect' }; trafficClass = 1; timeoutTicks = 60 } + $rdConsole)).ok) 'request an R&D snapshot'
+    $rdRequest = Wait-Item $rd.endpoint 'command'
+    Assert-True ($null -ne $rdRequest -and $rdRequest.command -ceq 'diagnose' -and
+        $rdRequest.producer -ceq $rdConsole.endpoint) 'the DM device receives the request'
+    $rdSample = @{ sampledAt = 1; working = $true; points = 123; nodes = 3; reason = 'ready' }
+    Assert-True ((Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $rdRequest.deliveryId
+        applied = $true; result = $rdSample }) }).ok) 'the device acknowledges the snapshot'
+    $rdResult = Wait-Result $rdConsole.endpoint 'diagnose'
+    Assert-True ($null -ne $rdResult -and $rdResult.producer -ceq $rd.endpoint -and
+        $rdResult.payload.points -eq 123) 'the console reads the points sent by the DM device'
+    Assert-True ((Invoke-Next @{ op = 'heartbeat'; snapshotId = 'svc3'; factSequence = '0' }).ok) 'heartbeat before the research view'
+    Assert-True ((Invoke-Next (@{ op = 'invoke'; instance = 'research.srv1'; command = 'view'
+        idempotencyKey = 'rnd-view'; arguments = @{ cursor = 0 }; trafficClass = 1; timeoutTicks = 60 } + $rdConsole)).ok) 'request the console view'
+    $rdViewRequest = Wait-Item $rd.endpoint 'command'
+    Assert-True ($null -ne $rdViewRequest -and $rdViewRequest.command -ceq 'view' -and
+        $rdViewRequest.payload.cursor -eq 0) 'the DM device receives the view cursor'
+    $rdViewPage = @{ cursor = 0; next = 0; points = '{"General Research":123}'; income = '{}'; organization = 'R&D'
+        nodes = '[{"id":"engineering","tier":1,"costs":{"General Research":23},"can_unlock":true}]'; designs = '[]' }
+    Assert-True ((Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $rdViewRequest.deliveryId
+        applied = $true; result = $rdViewPage }) }).ok) 'the device acknowledges the view'
+    $rdViewResult = Wait-Result $rdConsole.endpoint 'view'
+    Assert-True ($null -ne $rdViewResult -and $rdViewResult.producer -ceq $rd.endpoint -and
+        $rdViewResult.payload.nodes -ceq $rdViewPage.nodes) 'the console receives the view page from the DM device'
+    Assert-True ((Invoke-Next (@{ op = 'invoke'; instance = 'research.srv1'; command = 'research'
+        idempotencyKey = 'rnd-purchase'; intent = 1; commandAccess = 'id:24'; arguments = @{ node = 'engineering'; quote = 23 }
+        trafficClass = 1; timeoutTicks = 60 } + $rdConsole)).ok) 'send a research purchase'
+    $rdPurchase = Wait-Item $rd.endpoint 'command'
+    Assert-True ($null -ne $rdPurchase -and $rdPurchase.command -ceq 'research' -and
+        $rdPurchase.payload.node -ceq 'engineering' -and
+        $rdPurchase.commandAccess -ceq 'id:24') 'the purchase and its access snapshot arrive at the DM endpoint'
+    $rdPurchaseAnswer = @{ outcome = 'researched'; node = 'engineering'; revision = 2; price = 23; available = 100 }
+    Assert-True ((Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $rdPurchase.deliveryId
+        applied = $true; result = $rdPurchaseAnswer }) }).ok) 'the R&D server acknowledges the purchase'
+    $rdReceipt = Wait-Result $rdConsole.endpoint 'research'
+    Assert-True ($null -ne $rdReceipt -and $rdReceipt.producer -ceq $rd.endpoint -and
+        $rdReceipt.payload.available -eq 100) 'the console receives the balance from the DM server'
+    Assert-True ((Invoke-Next (@{ op = 'endpoint_detach' } + $rd)).ok) 'detach the test server'
+    Assert-True ((Invoke-Next (@{ op = 'endpoint_detach' } + $rdConsole)).ok) 'detach the test console'
 
     # network.diagnostics: an APC answers about its own ports once the request reached it over the network.
     # The Host answers on the APC's behalf from the published world; the asker learns nothing without a route.
@@ -1266,7 +1029,7 @@ try {
     }
     $schema = Read-QueryInstance 'schema' 'door.a' 'schema-visible'
     Assert-True ($schema.status -ceq 'complete' -and $schema.instance -ceq 'door.a' -and $schema.serviceType -ceq 'machine.door' -and
-        $schema.schema -ceq 'machine.door_state' -and $schema.major -eq 1 -and $schema.minor -eq 0 -and $schema.commands -ceq 'set_state,control') 'query reads the registered contract'
+        $schema.schema -ceq 'machine.door_state' -and $schema.major -eq 1 -and $schema.minor -eq 0 -and $schema.commands -ceq 'set_state,control,diagnose') 'query reads the registered contract'
     $idle = Read-QueryInstance 'state' 'door.a' 'state-idle'
     Assert-True ($idle.status -ceq 'complete' -and $idle.publication -ceq 'idle' -and $idle.sequence -ceq '0') 'the new service has not published'
     $doorState = @{ press = 'ipc-test'; state = 'closed'; changed = $true }
@@ -1441,9 +1204,9 @@ try {
         $items = (Invoke-Next @{ op = 'delivery_poll'; afterSequence = '0'; limit = 32 }).result.items | Where-Object { $_.recipient -ceq 'eng-1' -and $_.kind -ceq 'result' }
         foreach ($item in $items) { $null = Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $item.deliveryId; applied = $true }) } }
     }
-    $programsFile = Join-Path $work 'research' "programs-$(([guid]$blockedHello.roundEpoch).ToString('N')).json"
+    $programsFile = Join-Path $work 'research' "programs-$(([guid]$shellHello.roundEpoch).ToString('N')).json"
     $checkpointObstacle = "$programsFile.tmp"
-    $programStatusUri = "http://127.0.0.1:$httpPort/api/research/status"
+    $programStatusUri = "http://127.0.0.1:$httpPort/api/host-services/status"
     $beforeCheckpoint = (Invoke-RestMethod $programStatusUri -TimeoutSec 2).background.programs
     # The temporary file cannot be opened while a directory occupies its name.
     [void][IO.Directory]::CreateDirectory($checkpointObstacle)
@@ -1636,7 +1399,7 @@ end
     $survivor = Invoke-Program 'start' @{ name = 'survivor'; source = "on links | where state -ne up`ninvoke netdiag.apc2 link_state reason=refresh" } '20'
     Assert-True ($survivor.status -ceq 'started') 'the surviving rule starts'
     Start-Sleep -Milliseconds 1600
-    Assert-True ((Test-Path -LiteralPath $programsFile) -and (Get-Content -Raw -LiteralPath $programsFile) -clike '*"survivor"*') 'the rule is written next to the round journal'
+    Assert-True ((Test-Path -LiteralPath $programsFile) -and (Get-Content -Raw -LiteralPath $programsFile) -clike '*"survivor"*') 'the rule is written to the round checkpoint'
     $owner.Dispose()
     $owner = $null
     $hostProcess.Kill($true)
@@ -1662,7 +1425,7 @@ end
     for ($attempt = 0; $attempt -lt 100 -and $null -eq $owner; $attempt++) {
         try {
             $owner = Open-Stream
-            Send-Frame $owner $blockedHello
+            Send-Frame $owner $shellHello
             $session = Read-Frame $owner
             if (-not $session.ok) { $owner.Dispose(); $owner = $null; Start-Sleep -Milliseconds 50 }
         }
@@ -2093,10 +1856,7 @@ finally {
     $hostProcess.Dispose()
 }
 
-# Durable journal damage before research authority (P5 safety gate). A torn tail is what an interrupted
-# append leaves and is cut off on open. Damage a whole record cannot be that: the records behind it were
-# flushed before they were acknowledged, so the Host refuses the round whole, leaves the file untouched,
-# blocks research and keeps the network. Restoring the journal opens it again without a Host restart.
+# An old journal stays on disk for offline migration. The Host never opens it or gates transport on it.
 $damageWork = [IO.Directory]::CreateTempSubdirectory('netdm-ipc-damage-').FullName
 $script:pipe = 'netdm-damage-' + [guid]::NewGuid().ToString('N')
 $script:socketPath = Join-Path $damageWork 'core.sock'
@@ -2117,34 +1877,15 @@ $damageLaunch.Environment['NetDM__HttpPort'] = "$script:httpPort"
 $damageLaunch.Environment['Logging__LogLevel__Default'] = 'Error'
 $damageLaunch.Environment['NetDM__ResearchDirectory'] = Join-Path $damageWork 'research'
 $damageLaunch.Environment['NetDM__HeartbeatFreshnessSeconds'] = '5'
+$damageHello = @{ id = 'hello'; op = 'hello'; protocolMajor = 1; protocolMinor = 2
+    serverId = 'station-damage'; roundEpoch = [guid]::NewGuid().ToString() }
+$legacyDirectory = Join-Path $damageWork 'research'
+[void][IO.Directory]::CreateDirectory($legacyDirectory)
+$legacyJournal = Join-Path $legacyDirectory ("research-{0:N}.journal" -f [guid]$damageHello.roundEpoch)
+$legacyBytes = [Text.Encoding]::ASCII.GetBytes('NDMRJ001-legacy-migration-fixture')
+[IO.File]::WriteAllBytes($legacyJournal, $legacyBytes)
 $damageHost = [Diagnostics.Process]::Start($damageLaunch)
-function Get-ResearchStatus {
-    $response = Invoke-WebRequest "http://127.0.0.1:$script:httpPort/api/research/status" -SkipHttpErrorCheck -TimeoutSec 5
-    return @{ Status = [int]$response.StatusCode; Body = ($response.Content | ConvertFrom-Json -AsHashtable) }
-}
-function Wait-ResearchStorage([string] $State) {
-    $probe = $null
-    for ($poll = 0; $poll -lt 100; $poll++) {
-        try { $probe = Get-ResearchStatus } catch { $probe = $null }
-        if ($null -ne $probe -and $probe.Body.storage -ceq $State) { return $probe }
-        Start-Sleep -Milliseconds 100
-    }
-    return $probe
-}
-function Get-RecordOffsets([byte[]] $Journal) {
-    $offsets = [Collections.Generic.List[long]]::new()
-    $offset = 8L
-    while ($offset + 8 -le $Journal.Length) {
-        $offsets.Add($offset)
-        $size = [BitConverter]::ToInt32($Journal, [int]$offset)
-        if ($size -le 0 -or $size -gt 65536 -or $offset + 8 + $size -gt $Journal.Length) { break }
-        $offset += 8 + $size
-    }
-    return $offsets
-}
 try {
-    $damageHello = @{ id = 'hello'; op = 'hello'; protocolMajor = 1; protocolMinor = 2
-        serverId = 'station-damage'; roundEpoch = [guid]::NewGuid().ToString() }
     $session = $null
     $owner = $null
     for ($attempt = 0; $attempt -lt 150 -and $null -eq $owner; $attempt++) {
@@ -2160,72 +1901,21 @@ try {
         }
         if ($null -eq $owner) { Start-Sleep -Milliseconds 50 }
     }
-    Assert-True ($null -ne $owner -and $session.ok) 'the damaged-round Host opens a session'
+    Assert-True ($null -ne $owner -and $session.ok) 'the Host opens a session with a legacy journal present'
     $script:seq = 0
-    $damageRegister = @{ op = 'research_storage'; payload = @{ storage = 'srv1'; generation = '1'; domain = 'station'; action = 'register' } }
-    Assert-True ((Send-Catalog).ok) 'the damaged round binds its catalog before the damage'
-    $registered = Invoke-Next $damageRegister.Clone()
-    Assert-True ($registered.ok) "the first storage is registered before the damage: $($registered | ConvertTo-Json -Compress)"
-    Assert-True ((Invoke-Next @{ op = 'research_storage'; payload = @{ storage = 'srv2'; generation = '1'; domain = 'station'; action = 'register' } }).ok) 'a second storage is registered'
-    Assert-True ((Wait-ResearchStorage 'ready').Body.storage -ceq 'ready') 'the journal of the round is ready'
-    $journal = Join-Path (Join-Path $damageWork 'research') ("research-{0:N}.journal" -f [guid]$damageHello.roundEpoch)
-    Assert-True (Test-Path -LiteralPath $journal) 'the round has its journal'
-    $owner.Dispose()
-    $owner = $null
-    $damageHost.Kill($true)
-    $damageHost.WaitForExit()
-    # A whole record whose payload changed after it was flushed: not a tail, and everything behind it was
-    # acknowledged.
-    $fullJournal = [IO.File]::ReadAllBytes($journal)
-    $offsets = Get-RecordOffsets $fullJournal
-    Assert-True ($offsets.Count -ge 4) 'the journal holds several whole records'
-    $damagedJournal = [byte[]]$fullJournal.Clone()
-    $damagedJournal[$offsets[2] + 10] = $damagedJournal[$offsets[2] + 10] -bxor 0xFF
-    [IO.File]::WriteAllBytes($journal, $damagedJournal)
-    $damagedBytes = [IO.File]::ReadAllBytes($journal)
-    $damageHost = [Diagnostics.Process]::Start($damageLaunch)
-    $session = $null
-    $owner = $null
-    for ($attempt = 0; $attempt -lt 150 -and $null -eq $owner; $attempt++) {
-        try {
-            $owner = Open-Stream
-            Send-Frame $owner $damageHello
-            $session = Read-Frame $owner
-            if (-not $session.ok) { $owner.Dispose(); $owner = $null; $session = $null }
-        }
-        catch {
-            if ($null -ne $owner) { $owner.Dispose(); $owner = $null }
-            if ($damageHost.HasExited) { throw }
-        }
-        if ($null -eq $owner) { Start-Sleep -Milliseconds 50 }
-    }
-    Assert-True ($null -ne $owner -and $session.ok) 'the damaged round still gets its session'
-    $script:seq = 0
-    $corrupt = Wait-ResearchStorage 'corrupt'
-    Assert-True ($corrupt.Body.storage -ceq 'corrupt' -and $corrupt.Body.damage.reason -ceq 'checksum' -and
-        $corrupt.Body.damage.offset -eq $offsets[2] -and $corrupt.Body.damage.wholeRecords -eq 2 -and
-        $corrupt.Body.damage.length -eq $damagedBytes.Length) "damage after whole records is reported as damage: $($corrupt.Body | ConvertTo-Json -Depth 5 -Compress)"
-    Assert-True ([Convert]::ToHexString([IO.File]::ReadAllBytes($journal)) -ceq [Convert]::ToHexString($damagedBytes)) 'a journal damaged in the middle is not repaired or shortened'
-    # The world publishes its snapshot in the damaged round: the network serves the game, research does not.
     Assert-True ((Invoke-Next @{ op = 'snapshot_begin'; snapshotId = 'dmg'; profile = 'apc_map'
-        chunkCount = 1; factCount = $mapFacts.Count; factSequence = '0' }).ok) 'damaged round snapshot begin'
-    Assert-True ((Invoke-Next @{ op = 'snapshot_chunk'; snapshotId = 'dmg'; chunkIndex = 0; factsJson = $chain; digest = $chainDigest }).ok) 'damaged round snapshot chunk'
-    Assert-True ((Invoke-Next @{ op = 'snapshot_commit'; snapshotId = 'dmg'; digest = (Get-Digest $chainDigest) }).ok) 'damaged round snapshot commit'
+        chunkCount = 1; factCount = $mapFacts.Count; factSequence = '0' }).ok) 'legacy fixture snapshot begin'
+    Assert-True ((Invoke-Next @{ op = 'snapshot_chunk'; snapshotId = 'dmg'; chunkIndex = 0; factsJson = $chain; digest = $chainDigest }).ok) 'legacy fixture snapshot chunk'
+    Assert-True ((Invoke-Next @{ op = 'snapshot_commit'; snapshotId = 'dmg'; digest = (Get-Digest $chainDigest) }).ok) 'legacy fixture snapshot commit'
     $damageReady = Invoke-Next @{ op = 'snapshot_ready'; snapshotId = 'dmg'; factSequence = '0' }
-    Assert-True ($damageReady.ok) 'damaged round snapshot ready'
+    Assert-True ($damageReady.ok) 'legacy fixture snapshot ready'
     $session['streamId'] = $damageReady.streamId
-    Assert-True ((Invoke-Next @{ op = 'heartbeat'; snapshotId = 'dmg'; factSequence = '0' }).ok) 'damaged round heartbeat'
-    $damageGame = Get-GameReadiness
-    Assert-True ($damageGame.Status -eq 503 -and $damageGame.Body.research -ceq 'corrupt' -and $damageGame.Body.networkReady -and
-        -not $damageGame.Body.researchReady) "damaged storage makes the game unready while the network stays up: $($damageGame.Body | ConvertTo-Json -Depth 5 -Compress)"
-    $network = Invoke-WebRequest "http://127.0.0.1:$script:httpPort/api/readiness/network" -SkipHttpErrorCheck -TimeoutSec 5
-    Assert-True ([int]$network.StatusCode -eq 200) 'network readiness does not wait for research storage'
-    Assert-True ((Invoke-Next @{ op = 'packet_send'; a = '1'; b = '2'; bytes = 96; requestId = 'damage-blocked' }).ok) 'the network admits work without research storage'
-    Assert-True ((Invoke-Next $damageRegister.Clone()).error -ceq 'research_unavailable') 'research writes stay blocked'
-    Start-Sleep -Milliseconds 1200
-    Assert-True ((Wait-ResearchStorage 'corrupt').Body.storage -ceq 'corrupt') 'a damaged journal is not retried into a truncated one'
-    # An operator restores the journal: the same round opens it again without a Host restart.
-    Remove-Item -LiteralPath $journal
+    Assert-True ((Invoke-Next @{ op = 'heartbeat'; snapshotId = 'dmg'; factSequence = '0' }).ok) 'legacy fixture heartbeat'
+    $health = Get-GameReadiness
+    Assert-True ($health.Status -eq 200 -and $health.Body.networkReady) 'a legacy journal cannot block network readiness'
+    $legacyRequest = Invoke-Next @{ op = 'research_state'; payload = @{} }
+    Assert-True (-not $legacyRequest.ok) 'the Host refuses legacy R&D control-plane operations'
+    Assert-True ([Convert]::ToHexString([IO.File]::ReadAllBytes($legacyJournal)) -ceq [Convert]::ToHexString($legacyBytes)) 'the legacy journal stays untouched'
     $owner.Dispose()
     $owner = $null
     $session = $null
@@ -2243,10 +1933,7 @@ try {
         if ($null -eq $owner) { Start-Sleep -Milliseconds 50 }
     }
     $script:seq = 0
-    $reopened = Wait-ResearchStorage 'ready'
-    Assert-True ($reopened.Body.storage -ceq 'ready' -and $null -eq $reopened.Body.damage) 'a restored journal opens again'
-    Assert-True ((Send-Catalog).ok) 'the restored round binds its catalog again'
-    Assert-True ((Invoke-Next $damageRegister.Clone()).ok) 'research accepts writes after the restore'
+    Assert-True ($null -ne $owner -and $session.ok) 'the same world reconnects independently of its legacy journal'
 
     # NETRUN uses the live network after reconnect, including scan and presence travel.
     Assert-True ((Invoke-Next @{ op = 'snapshot_begin'; snapshotId = 'dmg2'; profile = 'apc_map'
@@ -2701,6 +2388,81 @@ stop
     Assert-True ((Invoke-Next @{ op = 'netrun_panel'; payload = (@{ operator = $true; operations = 8 } + $replacementActor) }).ok) `
         'the active stream remains usable at the same sequence after the rejection'
     Write-Host 'NETDM_OPERATOR_FENCES_PASS'
+
+    # A portable operator controls the pump through the same receipt boundary, with its own DM permission.
+    $nrPump = @{ endpoint = 'nr-pump'; generation = '1' }
+    Assert-True ((Invoke-Next (@{ op = 'endpoint_attach'; a = '2'; domain = 'station' } + $nrPump)).ok) 'pump endpoint attaches'
+    Assert-True ((Invoke-Next (@{ op = 'service_register'; instance = 'pump.nr'; serviceType = 'atmos.pump'
+        schema = 'station.gas_pump_state'; major = 1 } + $nrPump)).ok) 'pump service registers'
+    $pumpHost = Invoke-Next @{ op = 'netrun_host'; payload = @{ name = 'netrun.pump'; class = 'Terminal'; node = 2
+        provider = 'nr-pump'; providerGeneration = 1; services = @{ 'atmos.pump' = 'pump.nr' } } }
+    Assert-True ($pumpHost.ok) 'pump device host is registered'
+    $pumpDeck = Invoke-Next @{ op = 'netrun_host'; payload = @{ name = 'netrun.pumpdeck'; class = 'Cyberdeck'; node = 1
+        capacityCu = 20; rateCu = 5; memorySlots = 4 } }
+    Assert-True ($pumpDeck.ok) 'pump operator deck is registered'
+    $pumpActor = @{ principal = 'nr-pump-user'; endpoint = 'nr-pump-op'; generation = 1; session = 1 }
+    $pumpEndpoint = @{ endpoint = $pumpActor.endpoint; generation = '1' }
+    Assert-True ((Invoke-Next (@{ op = 'endpoint_attach'; a = '1'; domain = 'station' } + $pumpEndpoint)).ok) 'pump operator endpoint attaches'
+    Assert-True ((Invoke-Next @{ op = 'netrun_presence'; payload = (@{ action = 'enter'; host = $pumpDeck.result.host } + $pumpActor) }).ok) 'pump operator enters NETRUN'
+    Assert-True ((Invoke-Next @{ op = 'netrun_execute'; payload = (@{ operator = $true; action = 'net.scan'; intent = 1 } + $pumpActor) }).result.status -ceq 'committed') `
+        'pump operator discovers its target'
+
+    $pumpDirect = Invoke-Next (@{ op = 'invoke'; instance = 'pump.nr'; command = 'netrun_set_pump_power'
+        idempotencyKey = 'nr-pump-direct'; arguments = @{ enabled = $true }; trafficClass = 1 } + $pumpEndpoint)
+    Assert-True ($pumpDirect.error -ceq 'unknown_command') 'the pump has only one service command for changing power'
+    $pumpIntent = @{ operator = $true; action = 'device.pump.enable'; target = $pumpHost.result.host
+        intent = 2; doorAccess = $true } + $pumpActor
+    $pumpDenied = Invoke-Next @{ op = 'netrun_execute'; payload = $pumpIntent }
+    Assert-True ($pumpDenied.result.status -ceq 'forbidden' -and $pumpDenied.result.reason -ceq 'access_denied') `
+        'door permission cannot authorize the pump'
+
+    $pumpIntent.intent = 3
+    $pumpIntent.commandAccess = 'id:24'
+    $pumpSent = Invoke-Next @{ op = 'netrun_execute'; payload = $pumpIntent }
+    Assert-True ($pumpSent.result.status -ceq 'accepted') 'an authorized pump intent is sent'
+    $pumpIntent.commandAccess = 'id:'
+    $pumpRetry = Invoke-Next @{ op = 'netrun_execute'; payload = $pumpIntent }
+    Assert-True ($pumpRetry.result.operation -eq $pumpSent.result.operation) 'a retry after a credential change keeps the original operation'
+    $pumpDelivery = Wait-Item 'nr-pump' 'command'
+    Assert-True ($null -ne $pumpDelivery -and $pumpDelivery.command -ceq 'set_pump_power' -and
+        $pumpDelivery.instance -ceq 'pump.nr' -and $pumpDelivery.payload.enabled -eq $true -and
+        $pumpDelivery.actor -ceq $pumpActor.principal -and $pumpDelivery.producer -ceq $pumpActor.endpoint -and
+        $pumpDelivery.operatorSession -eq $pumpActor.session -and
+        $pumpDelivery.commandAccess -ceq 'id:24') 'the pump receives the original access snapshot alongside the requested state'
+    Assert-True ((Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $pumpDelivery.deliveryId; applied = $true
+        result = @{ enabled = $true; targetPressure = 101.3 } }) }).ok) 'the pump acknowledges the observed state'
+    $pumpReceipt = Wait-Item $pumpActor.endpoint 'result'
+    Assert-True ($null -ne $pumpReceipt -and $pumpReceipt.operationId -ceq $pumpDelivery.operationId) 'the pump result returns to its operator'
+    Assert-True ((Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $pumpReceipt.deliveryId; applied = $true }) }).ok) 'the initiator accepts the pump result'
+    for ($poll = 0; $poll -lt 40; $poll++) {
+        $pumpCompleted = Invoke-Next @{ op = 'netrun_execute'; payload = $pumpIntent }
+        if ($pumpCompleted.result.status -ceq 'committed') { break }
+        Start-Sleep -Milliseconds 100
+    }
+    Assert-True ($pumpCompleted.result.status -ceq 'committed' -and $pumpCompleted.result.operation -eq $pumpSent.result.operation -and
+        ($pumpCompleted.result.result | ConvertFrom-Json).enabled -eq $true) 'the original pump intent reports the confirmed result'
+    Start-Sleep -Milliseconds 2100 # Both pump directions share the same cooldown.
+    $withoutAccess = @{ operator = $true; action = 'device.pump.disable'; target = $pumpHost.result.host
+        intent = 4; commandAccess = 'id:' } + $pumpActor
+    $deniedSent = Invoke-Next @{ op = 'netrun_execute'; payload = $withoutAccess }
+    Assert-True ($deniedSent.result.status -ceq 'accepted') 'the network carries an operator request without the required machine access'
+    $deniedDelivery = Wait-Item 'nr-pump' 'command'
+    Assert-True ($null -ne $deniedDelivery -and $deniedDelivery.commandAccess -ceq 'id:') 'the receiver gets the empty access snapshot'
+    Assert-True ((Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $deniedDelivery.deliveryId; applied = $false
+        reason = 'access_denied' }) }).ok) 'the world declines the request'
+    $deniedReceipt = Wait-Item $pumpActor.endpoint 'result'
+    Assert-True ($null -ne $deniedReceipt -and $deniedReceipt.operationId -ceq $deniedDelivery.operationId -and
+        $deniedReceipt.reason -ceq 'access_denied') 'the network returns the refusal to the sender'
+    Assert-True ((Invoke-Next @{ op = 'delivery_ack'; acks = @(@{ deliveryId = $deniedReceipt.deliveryId; applied = $true }) }).ok) 'the operator acknowledges the refusal'
+    for ($poll = 0; $poll -lt 40; $poll++) {
+        $deniedCompleted = Invoke-Next @{ op = 'netrun_execute'; payload = $withoutAccess }
+        if ($deniedCompleted.result.status -ceq 'rejected') { break }
+        Start-Sleep -Milliseconds 100
+    }
+    Assert-True ($deniedCompleted.result.status -ceq 'rejected' -and
+        $deniedCompleted.result.reason -ceq 'access_denied') 'the NETRUN operation shows the device refusal'
+    Assert-True ((Invoke-Next (@{ op = 'endpoint_detach' } + $pumpEndpoint)).ok) 'pump operator detaches'
+    Assert-True ((Invoke-Next (@{ op = 'endpoint_detach' } + $nrPump)).ok) 'pump provider detaches'
 
     # The loss scenario uses a separate operator so the earlier scan and door cooldowns do not affect it.
     $lossActor = @{ principal = 'nr-loss'; endpoint = 'nr-loss-op'; generation = 1; session = 1 }

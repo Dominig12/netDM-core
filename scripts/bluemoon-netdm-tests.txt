@@ -1,4 +1,6 @@
 /datum/unit_test/netdm_deferred_delivery
+/datum/unit_test/netdm_query_replies
+/datum/unit_test/netdm_subscription_lifecycle
 /datum/unit_test/netdm_observe/netrun_door_slice
 /datum/unit_test/netdm_observe/netrun_client_life
 /datum/unit_test/netdm_observe/netrun_client
@@ -18,7 +20,6 @@
 /datum/unit_test/netdm_observe/area_map/network_life_physical
 /datum/unit_test/netdm_observe/area_map/atmos_telemetry
 /datum/unit_test/netdm_observe/area_map/messenger_authoritative
-/datum/unit_test/netdm_observe/area_map/radio_uplink
 /datum/unit_test/netdm_door_attachment
 /datum/unit_test/netdm_effect_intent_scope
 /datum/unit_test/netdm_observe/area_map/door_attachment_window

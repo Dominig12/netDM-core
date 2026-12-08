@@ -76,6 +76,15 @@ within the bound operator session. Gaps are allowed. The Host compares the typed
 action or preset, and target. The scan target is implicit. `doorAccess` supplies the DM access check
 when admitting a fresh door intent. The separate execution variant uses its existing `key`.
 
+The world adapter can supply an optional `commandAccess` string on framed `invoke` and operator
+`netrun_execute`. The Host carries it as opaque command metadata, including when a Shell command
+dispatches a nested call. DM authorizes the target effect against the snapshot carried by the command.
+An identical retry keeps the original snapshot.
+
+A positive optional `intent` on framed `invoke` scopes a world-device effect to the stream and
+the sender endpoint generation. A retry preserves the sequence and the original metadata.
+The older `invoke_effect` spelling is accepted for existing bridge clients with the same scope.
+
 Within the 64-number window, an identical action reads its original operation and its available
 outcome. A repeated preset returns `duplicate` with the original process ID. Changing an intent's
 parameters returns `intent_conflict`. An unrecorded number at or below the session watermark returns
@@ -94,7 +103,7 @@ of the JSON object entries sent on the wire).
   "version": "1.2",
   "protocol": { "major": 1, "minor": 2, "frameBodyBytes": 1048576, ... },
   "errorCodes": [ ... ],            // closed transport/control-plane list; see errorCodeScope for what it covers
-  "moduleOwners": { "research": { "module": "ResearchIpcModule", "operations": [ ... ] }, ... },
+  "moduleOwners": { "netrun": { "module": "NetRunIpcModule", "operations": [ ... ] }, ... },
   "operations": [
     {
       "name": "endpoint_attach",

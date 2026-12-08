@@ -19,6 +19,10 @@ public sealed record TransferView(string Transfer, string Source, string Destina
 /// <summary>A backup disk's manifest: knowledge only, never a balance (§13.8).</summary>
 public sealed record DiskView(string Disk, string Source, long Version, int Nodes, string CatalogHash);
 
+/// <summary>Full in-journal disk manifest for the offline DM transfer.</summary>
+public sealed record ResearchDiskSnapshot(string Disk, string Source, long Version, string CatalogHash,
+    IReadOnlyList<string> Unlocked, IReadOnlyDictionary<string, Dictionary<string, long>> Boosts);
+
 /// <summary>
 /// Knowledge a storage recorded after <c>since</c>, in record order: unlocked nodes and raised boosts.
 /// <c>Upto</c> is the last record included; with <c>More</c> the next batch starts there.
@@ -893,6 +897,22 @@ public sealed class ResearchLedger : IDisposable
     {
         lock (_gate)
             return _storages.Values.OrderBy(storage => storage.Id, StringComparer.Ordinal).Select(View).ToArray();
+    }
+
+    /// <summary>Recorded discounts, including knowledge retained by a destroyed storage.</summary>
+    public IReadOnlyDictionary<string, Dictionary<string, long>> MigrationBoosts(string storageId)
+    {
+        lock (_gate)
+            return _storages[storageId].Boosts.ToDictionary(pair => pair.Key, pair => Copy(pair.Value), StringComparer.Ordinal);
+    }
+
+    /// <summary>Independent copies of the latest disk manifests, also available when their source is destroyed.</summary>
+    public IReadOnlyList<ResearchDiskSnapshot> MigrationDisks()
+    {
+        lock (_gate)
+            return _disks.Values.OrderBy(disk => disk.Id, StringComparer.Ordinal).Select(disk =>
+                new ResearchDiskSnapshot(disk.Id, disk.Source, disk.Version, disk.Hash, disk.Nodes.ToArray(),
+                    disk.Boosts.ToDictionary(pair => pair.Key, pair => Copy(pair.Value), StringComparer.Ordinal))).ToArray();
     }
 
     public ResearchTotals Totals()

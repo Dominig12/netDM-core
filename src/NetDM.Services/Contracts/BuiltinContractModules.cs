@@ -15,7 +15,6 @@ public sealed partial class SchemaRegistry
         new CamerasModule(),
         new ResearchModule(),
         new MessengerModule(),
-        new RadioModule(),
         new DiagnosticsModule(),
         new QueriesModule(),
         new ShellModule(),
@@ -45,11 +44,6 @@ public sealed partial class SchemaRegistry
     private sealed class MessengerModule : IServiceContractModule
     {
         public void Register(SchemaRegistry registry) => RegisterMessenger(registry);
-    }
-
-    private sealed class RadioModule : IServiceContractModule
-    {
-        public void Register(SchemaRegistry registry) => RegisterRadio(registry);
     }
 
     private sealed class DiagnosticsModule : IServiceContractModule

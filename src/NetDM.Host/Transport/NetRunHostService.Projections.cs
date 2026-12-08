@@ -73,12 +73,17 @@ internal sealed partial class NetRunHostService
         lock (_gate)
         {
             var principal = _principals.TryGetValue(principalName, out var known) ? known : PrincipalId.None;
+            Func<HostSnapshot, IReadOnlyDictionary<string, string>>? serviceInstances = null;
             if (operatorSession.HasValue)
             {
                 RefreshOperatorSessions();
                 if (_operatorSessions.TryGetValue(principal.Value, out var actor) && actor.Endpoint == endpoint &&
                     actor.Sequence == operatorSession.Value)
+                {
                     RenewOperator(actor);
+                    var transport = _game.CaptureSession();
+                    serviceInstances = host => DeviceServiceInstances(transport, principal, actor, host);
+                }
                 else
                 {
                     principal = PrincipalId.None;
@@ -94,7 +99,7 @@ internal sealed partial class NetRunHostService
                     Math.Max(0, (nowTick - receipt.CompletedTick) * 100)))
                 .ToArray();
             return _projector.Panel(_runtime, _programs, principal, TickCount, hostLimit, actionLimit,
-                operationLimit, _game.Snapshot.Physical, packets, operatorSession);
+                operationLimit, _game.Snapshot.Physical, packets, operatorSession, serviceInstances);
         }
     }
 }

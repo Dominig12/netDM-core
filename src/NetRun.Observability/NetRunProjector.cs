@@ -26,7 +26,7 @@ public sealed class NetRunProjector
             views[i] = new HostStateView(host.Id.Value, host.Generation.Value, host.Name, host.Class.ToString(),
                 host.Powered, host.Operational, host.Compute?.CapacityCu ?? 0, host.Compute?.RateCuPerSecond ?? 0,
                 resources?.BufferCu ?? 0, resources?.MemoryHeld ?? 0, host.Memory?.Slots ?? 0,
-                runtime.Effects.On(host.Id, 8).Length, runtime.Alerts.Level(host.Id).ToString());
+                runtime.Effects.On(host.Id, 8).Length, runtime.Alerts.Level(host.Id).ToString(), host.EndpointType, host.DisplayName);
         }
         return new NetRunStateView(runtime.NowMilliseconds, ticks, views,
             runtime.Actions.ActionCount, runtime.Actions.OperationCount);
@@ -44,7 +44,8 @@ public sealed class NetRunProjector
     /// host it has merely scanned, and never a hidden host at all. This is the projection the client draws
     /// (UI-003, AT-12); a developer can still read the unfiltered state separately.
     /// </summary>
-    public ObservationView[] View(NetRunRuntime runtime, PrincipalId principal, int limit)
+    public ObservationView[] View(NetRunRuntime runtime, PrincipalId principal, int limit,
+        Func<HostSnapshot, IReadOnlyDictionary<string, string>>? serviceInstances = null)
     {
         ArgumentNullException.ThrowIfNull(runtime);
         var records = runtime.Knowledge.Known(principal, limit);
@@ -59,7 +60,7 @@ public sealed class NetRunProjector
             var identified = record.Level >= KnowledgeLevel.Identified;
             views.Add(new ObservationView(
                 host.Id.Value,
-                identified ? host.Name : string.Empty,
+                identified ? host.DisplayName ?? host.Name : string.Empty,
                 host.Network?.Node?.Value ?? 0,
                 host.Class.ToString(),
                 record.Level.ToString().ToLowerInvariant(),
@@ -71,7 +72,9 @@ public sealed class NetRunProjector
                 runtime.Effects.On(host.Id, 8).Length,
                 identified,
                 runtime.Alerts.Level(host.Id).ToString(),
-                host.Services?.Instances.Keys.ToArray() ?? []));
+                host.Services?.Instances.Keys.ToArray() ?? [],
+                serviceInstances?.Invoke(host),
+                identified ? host.EndpointType : null));
         }
         return views.ToArray();
     }
@@ -83,13 +86,14 @@ public sealed class NetRunProjector
     /// </summary>
     public object Panel(NetRunRuntime runtime, ProgramScheduler programs, PrincipalId principal, long ticks,
         int hostLimit, int actionLimit, int operationLimit, TopologySnapshot physical,
-        IReadOnlyList<TrafficPacketView> packets, long? operatorSession = null)
+        IReadOnlyList<TrafficPacketView> packets, long? operatorSession = null,
+        Func<HostSnapshot, IReadOnlyDictionary<string, string>>? serviceInstances = null)
     {
         ArgumentNullException.ThrowIfNull(runtime);
         ArgumentNullException.ThrowIfNull(programs);
         ArgumentNullException.ThrowIfNull(physical);
         ArgumentNullException.ThrowIfNull(packets);
-        var views = View(runtime, principal, hostLimit);
+        var views = View(runtime, principal, hostLimit, serviceInstances);
         var operations = principal.IsNone
             ? []
             : runtime.Actions.Recent(operationLimit, principal, operatorSession);
@@ -403,13 +407,13 @@ public sealed record ObservationView(
     bool Available, double BufferCu, int Effects, bool Identified,
     // The host's own alert level (§9.3), so a known host shows whether it is on guard.
     string Alert,
-    string[] Services);
+    string[] Services, IReadOnlyDictionary<string, string>? ServiceInstances = null, string? EndpointType = null);
 
 public sealed record HostStateView(
     ulong Host, ulong Generation, string Name, string HostClass, bool Powered, bool Operational,
     int ComputeCapacity, int ComputeRate, double BufferCu, int MemoryHeld, int MemorySlots, int Effects,
     // The host's own alert level (§9.3): Normal, Suspicious, Alert, Hostile or Lockdown.
-    string Alert);
+    string Alert, string? EndpointType = null, string? DisplayName = null);
 
 public sealed record NetRunStateView(
     long NowMilliseconds, long Ticks, HostStateView[] Hosts, int Actions, int Operations);

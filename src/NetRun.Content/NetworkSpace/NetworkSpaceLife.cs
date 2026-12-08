@@ -16,10 +16,8 @@ namespace NetRun.Content;
 ///   operator standing on a known node. They have no way to reach a device's services: a goal is a
 ///   description, not a command.
 ///
-/// The population is off unless the Host is started with <c>NetDM__NetLife=1</c> (or
-/// <c>NETDM_NET_LIFE=1</c>): the network-space layer is a tool a server opts into, not something a round
-/// gets by default. Everything is a ring or a list with an explicit cap; one pass acts on a few bots, so
-/// the packet tick and the presence pass keep their budgets.
+/// The population is bound to the world's transport stream. One pass acts on a bounded number of
+/// bots so the packet tick and the presence pass keep their budgets.
 /// </summary>
 public sealed partial class NetworkSpaceService
 {
@@ -41,13 +39,6 @@ public sealed partial class NetworkSpaceService
         if (Life.EnsureSession(stream))
             Channel.Clear(); // Discard previous-round channel messages.
     }
-
-    private bool? _lifeEnabled;
-
-    /// <summary>The network-space layer is opt-in: an ordinary round does not get bots or personas.</summary>
-    private bool LifeEnabled => _lifeEnabled ??=
-        Environment.GetEnvironmentVariable("NETDM_NET_LIFE") is "1" or "true" or "TRUE" ||
-        Environment.GetEnvironmentVariable("NetDM__NetLife") is "1" or "true" or "TRUE";
 
     private Dictionary<string, object> PersonaOf(EndpointKey owner)
     {
@@ -162,12 +153,10 @@ public sealed partial class NetworkSpaceService
 
     /// <summary>
     /// Host control plane for the population: a round event, an admin action or a test can seed agents
-    /// and retire them. Bounded and opt-in; without the layer every call is refused.
+    /// and retire them.
     /// </summary>
     public (bool Ok, string? Error, object? Result) Control(IGameNetwork game, JsonElement payload)
     {
-        if (!LifeEnabled)
-            return (false, "life_disabled", null);
         if (payload.ValueKind != JsonValueKind.Object)
             return (false, "invalid_request", null);
         var action = payload.TryGetProperty("action", out var actionValue) && actionValue.ValueKind == JsonValueKind.String

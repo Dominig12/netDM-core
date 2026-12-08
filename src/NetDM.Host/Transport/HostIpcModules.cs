@@ -1,6 +1,4 @@
 using System.Text.Json;
-using NetDM.Host.Research;
-using NetRun.Content;
 
 namespace NetDM.Host.Transport;
 
@@ -58,27 +56,7 @@ public sealed class HostIpcModuleRouter
     }
 }
 
-/// <summary>Research ledger control traffic: catalog, storage and incomes are not game-to-game bypasses.</summary>
-internal sealed class ResearchIpcModule(ResearchHost research) : IHostIpcModule
-{
-    public IReadOnlyCollection<string> Operations { get; } =
-    [
-        "research_catalog", "research_storage", "research_income", "research_grant",
-        "research_debit", "research_import", "research_boost", "research_state",
-        "research_replicate", "research_effects", "research_knowledge"
-    ];
-
-    // Research startup and journal recovery have to work while the snapshot is being synchronized.
-    public bool RequiresNetworkReady => false;
-
-    public HostIpcResult Execute(string operation, JsonElement? payload)
-    {
-        var (ok, error, result) = research.Handle(operation, payload);
-        return new(ok, error, result);
-    }
-}
-
-internal sealed class NetworkLifeIpcModule(GameNetworkService game, GameplayContent content) : IHostIpcModule
+internal sealed class NetworkLifeIpcModule(HostServiceWorker hostServices) : IHostIpcModule
 {
     public IReadOnlyCollection<string> Operations { get; } = ["network_life"];
     public bool RequiresNetworkReady => false;
@@ -87,7 +65,7 @@ internal sealed class NetworkLifeIpcModule(GameNetworkService game, GameplayCont
     {
         if (payload is not { ValueKind: JsonValueKind.Object } body)
             return new(false, "invalid_request", null);
-        var (ok, error, result) = content.NetworkSpace.Control(game, body);
+        var (ok, error, result) = hostServices.ControlNetworkLife(body);
         return new(ok, error, result);
     }
 }

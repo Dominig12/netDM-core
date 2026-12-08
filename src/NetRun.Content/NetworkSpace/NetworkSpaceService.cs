@@ -117,9 +117,7 @@ public sealed partial class NetworkSpaceService
     public void Tick(IGameNetwork game)
     {
         var now = Environment.TickCount64;
-        // Network life keeps its own cadence and is off unless the server opted in.
-        if (LifeEnabled)
-            LifePass(game, now);
+        LifePass(game, now);
         if (now < _nextPresencePass || Presences.Count == 0)
             return;
         _nextPresencePass = now + PresencePassMs;
@@ -428,8 +426,7 @@ public sealed partial class NetworkSpaceService
         };
         Presences[command.InitiatorKey] = presence;
         Settle(session, game.CapturePowerState(session), presence, now);
-        if (LifeEnabled)
-            Record("operator", presence.Node, OperatorName(presence), "оператор вошёл в сеть");
+        Record("operator", presence.Node, OperatorName(presence), "оператор вошёл в сеть");
         return JsonSerializer.SerializeToElement(Describe("entered", presence));
     }
 
@@ -441,8 +438,7 @@ public sealed partial class NetworkSpaceService
             return JsonSerializer.SerializeToElement(Describe(presence is null ? "none" : "ended", presence));
         if (!presence.Away)
         {
-            if (LifeEnabled)
-                Record("operator", presence.Node, OperatorName(presence), "оператор покинул сеть");
+            Record("operator", presence.Node, OperatorName(presence), "оператор покинул сеть");
             presence.Away = true;
             presence.AwaySince = now;
         }
@@ -680,7 +676,8 @@ public sealed partial class NetworkSpaceService
         if (Controlled(game, session, command, now, out var refusal) is not { } presence)
             return JsonSerializer.SerializeToElement(new { status = refusal, count = 0, fuel = 0, rows = "", error = refusal!.Replace('_', ' ') });
         var scope = new ShellCommandService.Scope(presence.Owner, presence.Instance, presence.Node, null, ActionKey(presence),
-            presence.Owner == presence.Provider ? presence.Provider : null, InvocationHost: presence.Provider);
+            presence.Owner == presence.Provider ? presence.Provider : null, InvocationHost: presence.Provider,
+            CommandAccess: command.CommandAccess);
         var result = NetShell.Run(arguments.GetProperty("line").GetString() ?? "",
             new ShellCommandService.Source(game, session, scope, this, context.Shell.Programs.List),
             ShellCommandService.ProgramLimits, new ShellCommandService.Sink(session, scope));
@@ -702,8 +699,9 @@ public sealed partial class NetworkSpaceService
             ticket = arguments.GetProperty("ticket").GetString(), enabled = arguments.GetProperty("enabled").GetBoolean()
         });
         var invocation = session.Services.Describe(presence.Owner, instance)?.ServiceType == "atmos.alarm"
-            ? session.Services.InvokeFrom(presence.Owner, presence.Provider, presence.Instance, presence.Node, instance, verb,
-                ActionKey(presence), payload, 50, PacketTrafficClass.Interactive)
+            ? new NetworkInteractionTools(session.Services).Send(
+                new NetworkToolActor(presence.Owner, ResidentProvider: presence.Provider, ResidentInstance: presence.Instance, ResidentNode: presence.Node),
+                new NetworkToolRequest(NetworkToolKind.Invoke, instance, verb, ActionKey(presence), payload), timeoutTicks: 50)
             : new InvokeResult(ServiceStatus.UnknownService, null);
         var rows = ShellCommandService.Format([ShellCommandService.Record(("instance", instance),
             ("status", invocation.Status == ServiceStatus.Ok ? "sent" : ServiceNames.Code(invocation.Status)),

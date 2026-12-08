@@ -7,6 +7,19 @@ public sealed partial class SchemaRegistry
 {
     private static void RegisterMachines(SchemaRegistry registry)
     {
+        registry.Register(new SchemaDefinition("machine.node_state", 1, 0,
+        [
+            new SchemaField("endpointType", SchemaFieldType.Text, true, MaxLength: 64),
+            new SchemaField("powered", SchemaFieldType.Boolean, true),
+            new SchemaField("operational", SchemaFieldType.Boolean, true)
+        ], new Dictionary<string, IReadOnlyList<string>> { ["full"] = ["endpointType", "powered", "operational"] },
+            MaxPayloadBytes: 192));
+        registry.Register(new SchemaDefinition("machine.node_request", 1, 0,
+            [new SchemaField("reason", SchemaFieldType.Text, false, MaxLength: 32)],
+            new Dictionary<string, IReadOnlyList<string>> { ["full"] = ["reason"] }, MaxPayloadBytes: 64));
+        registry.RegisterCommand("machine.node", "status", "machine.node_request", 1, "machine.node_state", 1,
+            transient: true, shellReadableResult: true);
+
         // machine.control: an idempotent set_state command, never a toggle.
         registry.Register(new SchemaDefinition("machine.power_state", 1, 0,
         [

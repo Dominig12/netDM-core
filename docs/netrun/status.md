@@ -1,13 +1,19 @@
 # Состояние реализации NETRUN / netDM (краткая сводка)
 
-Обновлено 29.11.2026. Этот документ — **краткая текущая сводка** для внешнего читателя.
+Обновлено 30.11.2026. Документ содержит текущую сводку и результаты предыдущих проверок.
 Каноническое состояние разработки, очередь, вердикты, аудит и передача — в [docs/agent/](../agent/):
 [CURRENT_STATE](../agent/CURRENT_STATE.md), [TASK_QUEUE](../agent/TASK_QUEUE.md),
 [REVIEW_QUEUE](../agent/REVIEW_QUEUE.md), [HANDOFF](../agent/HANDOFF.md).
 Полный исторический журнал реализации (до 29.11.2026, §-нумерация сохранена) —
 [history/status-journal-2026-11.md](history/status-journal-2026-11.md).
 
-## Пара и стенд
+## Оборудование и точки входа
+
+Текущая исходная пара в локальных коммитах `d0b973c4` (Core) и `ab62c8f96a` (Game).
+В рабочем diff реализованы статус фабрикатора и реле NTNet, вход через приложение NtOS и профили устройств.
+Новые сборки и прогоны открыты. [Руководство](equipment-access.md) · [Передача](../agent/HANDOFF.md).
+
+## Пара и стенд предыдущих проверок
 
 - Core: `netDM-core` @ `feature/byond-native-bridge`, HEAD `5ad00f3794f237f795ce51ff675f70f2943bf55c`.
 - Game: `MOLOT-BlueMoon-Station` @ `net-feature-dmcore-new`, HEAD `a851d20cd63b60dc496299e2f2ea070444d376fd`.

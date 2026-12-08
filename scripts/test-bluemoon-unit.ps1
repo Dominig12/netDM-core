@@ -8,7 +8,7 @@ param(
     [int] $TimeoutMinutes = 20,
     # Map config JSON for UNIT_TESTS builds without LOWMEMORYMODE, relative to the build directory.
     [string] $Map,
-    [switch] $NoObserve,
+    # Kept for older invocations. Observe now enables station cameras.
     [switch] $NetworkCameras,
     [switch] $CaptureHostDump,
     # NET-026: sample DreamDaemon/Host working set, private bytes and handles during the run.
@@ -72,9 +72,9 @@ function Save-HostDump([Diagnostics.Process] $Process, [string] $Directory) {
 $common = @{ NETDM_IPC_MODE = 'v1'; NETDM_PIPE_NAME = $pipe }
 $LogDirectory = "$LogDirectory-" + (Get-Date -Format 'HHmmss')
 $logRoot = Join-Path $build "data/logs/$LogDirectory"
-# The research ledger journal of this run's round lies next to its logs.
+# Keep this run's Shell checkpoints with its logs.
 $hostEnv = $common + @{ NetDM__HttpPort = "$port"; Logging__LogLevel__Default = 'Warning'; Logging__LogLevel__NetDM = 'Information'
-    NetDM__ResearchDirectory = (Join-Path $logRoot 'research'); NetDM__NetLife = '1'
+    NetDM__ResearchDirectory = (Join-Path $logRoot 'research')
     NetDM__SchedulerProfile = if ($SchedulerProfile) { 'true' } else { 'false' } }
 $host_ = $null
 $game = $null
@@ -99,10 +99,6 @@ try {
     }
     $gameEnv = $common + @{ NETDM_SERVER_ID = 'unit-p3'; NETDM_TEST_HTTP = $baseUrl
         NETDM_TEST_SCHEDULER_PROFILE = if ($SchedulerProfile) { '1' } else { '0' } }
-    if (-not $NoObserve) { $gameEnv.NETDM_OBSERVE = '1' }
-    if ($NetworkCameras) { $gameEnv.NETDM_CAMERA_MODE = 'authoritative' }
-# The dive layer is opt-in per round: the automated test round enables it explicitly.
-$gameEnv.NETDM_NET_IMMERSION = '1'
     $params = "log-directory=$LogDirectory&unit-test-list=$list"
     if ($Map) { $params += "&unit-test-map=$Map" }
     $started = Get-Date

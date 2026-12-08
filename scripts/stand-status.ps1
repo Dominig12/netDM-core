@@ -37,7 +37,7 @@ do {
     Show '/api/readiness/game' 300
     Show '/api/readiness/network' 300
     Show '/api/game/summary'
-    Show '/api/research/status'
+    Show '/api/host-services/status'
     Show '/api/scheduler' 400
     if ($Every -gt 0) { Start-Sleep -Seconds $Every }
 } while ($Every -gt 0)

@@ -78,25 +78,9 @@
         "netrun_program",
         "netrun_program_stop",
         "netrun_revoke",
+        "netrun_service",
         "netrun_state",
         "netrun_view"
-      ],
-      "requiresNetworkReady": false
-    },
-    "research": {
-      "module": "ResearchIpcModule",
-      "operations": [
-        "research_boost",
-        "research_catalog",
-        "research_debit",
-        "research_effects",
-        "research_grant",
-        "research_import",
-        "research_income",
-        "research_knowledge",
-        "research_replicate",
-        "research_state",
-        "research_storage"
       ],
       "requiresNetworkReady": false
     }
@@ -312,7 +296,9 @@
         { "dm": "idempotency_key", "json": "idempotencyKey", "kind": "text" },
         { "dm": "arguments", "json": "arguments", "kind": "list" },
         { "default": 50, "dm": "timeout_ticks", "json": "timeoutTicks", "kind": "int" },
-        { "default": true, "dm": "interactive", "json": "trafficClass", "kind": "int", "wire": "interactive ? 1 : 0" }
+        { "default": true, "dm": "interactive", "json": "trafficClass", "kind": "int", "wire": "interactive ? 1 : 0" },
+        { "dm": "command_access", "json": "commandAccess", "kind": "text", "optional": true },
+        { "dm": "intent", "json": "intent", "kind": "int", "optional": true }
       ],
       "name": "invoke",
       "wiredIn": "staged"
@@ -433,131 +419,9 @@
       "wiredIn": "once"
     },
     {
-      "copies": ["core", "molot"],
-      "direction": "dm2host",
-      "dmProc": "research",
-      "family": "research",
-      "fields": [
-        { "dm": "payload", "json": "payload", "kind": "list" }
-      ],
-      "name": "research_catalog",
-      "wiredIn": "staged"
-    },
-    {
-      "copies": ["core", "molot"],
-      "direction": "dm2host",
-      "dmProc": "research",
-      "family": "research",
-      "fields": [
-        { "dm": "payload", "json": "payload", "kind": "list" }
-      ],
-      "name": "research_storage",
-      "wiredIn": "staged"
-    },
-    {
-      "copies": ["core", "molot"],
-      "direction": "dm2host",
-      "dmProc": "research",
-      "family": "research",
-      "fields": [
-        { "dm": "payload", "json": "payload", "kind": "list" }
-      ],
-      "name": "research_income",
-      "wiredIn": "staged"
-    },
-    {
-      "copies": ["core", "molot"],
-      "direction": "dm2host",
-      "dmProc": "research",
-      "family": "research",
-      "fields": [
-        { "dm": "payload", "json": "payload", "kind": "list" }
-      ],
-      "name": "research_grant",
-      "wiredIn": "staged"
-    },
-    {
-      "copies": ["core", "molot"],
-      "direction": "dm2host",
-      "dmProc": "research",
-      "family": "research",
-      "fields": [
-        { "dm": "payload", "json": "payload", "kind": "list" }
-      ],
-      "name": "research_debit",
-      "wiredIn": "staged"
-    },
-    {
-      "copies": ["core", "molot"],
-      "direction": "dm2host",
-      "dmProc": "research",
-      "family": "research",
-      "fields": [
-        { "dm": "payload", "json": "payload", "kind": "list" }
-      ],
-      "name": "research_import",
-      "wiredIn": "staged"
-    },
-    {
-      "copies": ["core", "molot"],
-      "direction": "dm2host",
-      "dmProc": "research",
-      "family": "research",
-      "fields": [
-        { "dm": "payload", "json": "payload", "kind": "list" }
-      ],
-      "name": "research_boost",
-      "wiredIn": "staged"
-    },
-    {
-      "copies": ["core", "molot"],
-      "direction": "dm2host",
-      "dmProc": "research",
-      "family": "research",
-      "fields": [
-        { "dm": "payload", "json": "payload", "kind": "list" }
-      ],
-      "name": "research_state",
-      "wiredIn": "staged"
-    },
-    {
-      "copies": ["core", "molot"],
-      "direction": "dm2host",
-      "dmProc": "research",
-      "family": "research",
-      "fields": [
-        { "dm": "payload", "json": "payload", "kind": "list" }
-      ],
-      "name": "research_replicate",
-      "wiredIn": "staged"
-    },
-    {
-      "copies": ["core", "molot"],
-      "direction": "dm2host",
-      "dmProc": "research",
-      "family": "research",
-      "fields": [
-        { "dm": "payload", "json": "payload", "kind": "list" }
-      ],
-      "name": "research_effects",
-      "wiredIn": "staged"
-    },
-    {
-      "copies": ["core", "molot"],
-      "direction": "dm2host",
-      "dmProc": "research",
-      "family": "research",
-      "fields": [
-        { "dm": "payload", "json": "payload", "kind": "list" }
-      ],
-      "name": "research_knowledge",
-      "wiredIn": "staged"
-    },
-    {
       "copies": ["molot"],
       "direction": "dm2host",
-      "dmProc": "research",
-      "family": "research",
+      "dmProc": "network_life",
       "fields": [
         { "dm": "payload", "json": "payload", "kind": "list" }
       ],
@@ -738,6 +602,17 @@
         { "dm": "payload", "json": "payload", "kind": "list" }
       ],
       "name": "netrun_agent",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "netrun",
+      "family": "netrun",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "netrun_service",
       "wiredIn": "staged"
     },
     {

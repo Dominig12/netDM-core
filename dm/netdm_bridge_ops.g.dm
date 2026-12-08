@@ -104,8 +104,8 @@
         "timeoutTicks" = timeout_ticks,
         "trafficClass" = interactive ? 1 : 0))
 
-/datum/netdm_bridge/v1/staged/proc/invoke(endpoint_id, generation, instance, command, idempotency_key, list/arguments, timeout_ticks = 50, interactive = TRUE)
-    return request(list("op" = "invoke",
+/datum/netdm_bridge/v1/staged/proc/invoke(endpoint_id, generation, instance, command, idempotency_key, list/arguments, timeout_ticks = 50, interactive = TRUE, command_access, intent)
+    var/list/fields = list("op" = "invoke",
         "endpoint" = endpoint_id,
         "generation" = num2text(generation, 16),
         "instance" = instance,
@@ -113,7 +113,12 @@
         "idempotencyKey" = idempotency_key,
         "arguments" = arguments,
         "timeoutTicks" = timeout_ticks,
-        "trafficClass" = interactive ? 1 : 0))
+        "trafficClass" = interactive ? 1 : 0)
+    if(command_access)
+        fields["commandAccess"] = command_access
+    if(intent)
+        fields["intent"] = intent
+    return request(fields)
 
 /datum/netdm_bridge/v1/staged/proc/command_status(endpoint_id, generation, operation_id)
     return request(list("op" = "command_status",
@@ -173,11 +178,6 @@
 /datum/netdm_bridge/v1/staged/proc/delivery_status_message(message_id)
     return request(list("op" = "delivery_status",
         "messageId" = message_id))
-
-/datum/netdm_bridge/v1/staged/proc/research(op, list/payload)
-    if(!istext(op) || !islist(payload) || (copytext(op, 1, 10) != "research_"))
-        return null
-    return request(list("op" = op, "payload" = payload))
 
 /datum/netdm_bridge/proc/game_add_node(node_id, x, y, z = 0)
     return request(list("op" = "game_add_node",

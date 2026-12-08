@@ -1,5 +1,6 @@
 using System.Text.Json;
 using NetDM.Services;
+using NetRun.Content;
 using NetRun.Core;
 using NetRun.Runtime;
 
@@ -17,7 +18,7 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
         "netrun_principal", "netrun_host", "netrun_destroy", "netrun_lifecycle",
         "netrun_grant", "netrun_revoke", "netrun_actions", "netrun_execute",
         "netrun_knowledge", "netrun_view", "netrun_panel", "netrun_program", "netrun_program_stop",
-        "netrun_life", "netrun_presence", "netrun_agent", "netrun_state"
+        "netrun_life", "netrun_presence", "netrun_agent", "netrun_service", "netrun_state"
     ];
 
     // NETRUN administration has to work while the map snapshot is still being synchronized: the domain
@@ -41,6 +42,7 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
                 "netrun_revoke" => Revoke(payload),
                 "netrun_actions" => Actions(payload),
                 "netrun_execute" => ExecuteAction(payload),
+                "netrun_service" => DeviceService(payload),
                 "netrun_knowledge" => KnowledgeProjection(payload),
                 "netrun_view" => ObservationProjection(payload),
                 "netrun_panel" => PanelProjection(payload),
@@ -131,7 +133,12 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
                 services = new ServicesComponent(map);
         }
 
-        var definition = new HostDefinition(name, hostClass, network, compute, memory, storage, security, services);
+        var endpointType = Text(body, "endpointType");
+        var displayName = Text(body, "displayName");
+        if ((endpointType is not null && !ServiceNames.IsValid(endpointType)) || displayName is { Length: > 80 })
+            return new HostIpcResult(false, "invalid_request", null);
+        var definition = new HostDefinition(name, hostClass, network, compute, memory, storage, security, services,
+            endpointType, displayName);
         HostResult result;
         if (body.TryGetProperty("provider", out _))
         {
@@ -238,8 +245,11 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
                 Integer(body, "intent") is not (> 0 and int intent) || target < 0 ||
                 (actionId != "net.scan" && target == 0))
                 return new HostIpcResult(false, "invalid_request", null);
+            var commandAccess = Text(body, "commandAccess");
+            if (commandAccess is { Length: > 4_096 })
+                return new HostIpcResult(false, "invalid_request", null);
             var operatorOutcome = netrun.ExecuteOperator(principalName, endpoint, session, actionId, new HostId((ulong)target),
-                Flag(body, "doorAccess") == true, intent);
+                Flag(body, "doorAccess") == true, intent, commandAccess);
             return ActionReply(operatorOutcome);
         }
         if (Text(body, "key") is not { Length: > 0 and <= 96 } key ||
@@ -252,6 +262,21 @@ internal sealed class NetRunIpcModule(NetRunHostService netrun) : IHostIpcModule
         var outcome = netrun.Execute(principalName, actionId, new HostId((ulong)execution), new HostId((ulong)target),
             key, identity, control);
         return ActionReply(outcome);
+    }
+
+    private HostIpcResult DeviceService(JsonElement? payload)
+    {
+        if (payload is not { ValueKind: JsonValueKind.Object } body ||
+            Text(body, "principal") is not { Length: > 0 } principal || !TryEndpoint(body, out var endpoint) ||
+            Integer(body, "session") is not (> 0 and int session) || Integer(body, "intent") is not (> 0 and int intent) ||
+            Integer(body, "host") is not (> 0 and int host) || Text(body, "line") is not { Length: > 0 and <= 1024 } line)
+            return new HostIpcResult(false, "invalid_request", null);
+        var commandAccess = Text(body, "commandAccess");
+        if (commandAccess is { Length: > 4_096 })
+            return new HostIpcResult(false, "invalid_request", null);
+        var (output, error) = netrun.RunOperatorService(principal, endpoint, session, new HostId((ulong)host),
+            intent, line, commandAccess);
+        return new HostIpcResult(output.HasValue, error, output);
     }
 
     private static HostIpcResult ActionReply(ActionOutcome outcome) =>

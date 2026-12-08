@@ -3,5 +3,6 @@
   <ItemGroup>
     <ProjectReference Include="../../src/NetRun.Core/NetRun.Core.csproj" />
     <ProjectReference Include="../../src/NetRun.Runtime/NetRun.Runtime.csproj" />
+    <ProjectReference Include="../../src/NetRun.Content/NetRun.Content.csproj" />
   </ItemGroup>
 </Project>

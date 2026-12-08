@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)] [string] $Bundle, [switch] $NetworkLife)
+param([Parameter(Mandatory)] [string] $Bundle)
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $Bundle).Path)
 $state = Join-Path $root 'state'
@@ -21,13 +21,8 @@ $info.CreateNoWindow = $true
 $info.RedirectStandardOutput = $info.RedirectStandardError = $true
 $info.WorkingDirectory = $root
 $info.Environment['PATH'] = "$env:WINDIR\System32;$env:WINDIR"
-# P13: pass the opt-in layer switches to the launcher explicitly; they are not part of the default run.
-foreach ($name in @('NETDM_NET_LIFE', 'NETDM_NET_IMMERSION')) {
-    $value = [Environment]::GetEnvironmentVariable($name)
-    if ($value) { $info.Environment[$name] = $value }
-}
 foreach ($argument in @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $root 'Start-BlueMoon.ps1'),
-        '-GamePort', $ports[0], '-HostPort', $ports[1], '-DatabasePort', $ports[2]) + @(if ($NetworkLife) { '-NetworkLife' })) {
+        '-GamePort', $ports[0], '-HostPort', $ports[1], '-DatabasePort', $ports[2])) {
     $info.ArgumentList.Add([string]$argument)
 }
 $launcher = [Diagnostics.Process]::Start($info)
@@ -72,13 +67,8 @@ try {
         throw 'DreamDaemon is outside the bundle.'
     }
     $summary = Invoke-RestMethod "$base/api/game/summary"
-    $journal = Invoke-RestMethod "$base/api/research/status"
     $rounds = Read-RoundCount
     if ($summary.nodes -lt 1 -or $initial.schema -ne '4.7' -or $rounds -lt 1) { throw 'Missing APCs or database round.' }
-    if ($journal.storage -ne 'ready' -or !$journal.round -or !$journal.totals.balanced -or
-        [IO.Path]::GetDirectoryName($journal.journal) -ne (Join-Path $state 'research')) {
-        throw 'The round did not open a ready, balanced journal in the bundle state.'
-    }
     $developerRoute = Invoke-WebRequest "$base/api/benchmark-suite" -SkipHttpErrorCheck
     if ($developerRoute.StatusCode -ne 404) { throw 'Deployment profile exposes benchmark endpoints.' }
 
@@ -90,12 +80,6 @@ try {
     if ($recovered.daemonPid -ne $initial.daemonPid -or $recovered.dbPid -ne $initial.dbPid -or
         $recovered.hostPid -eq $initial.hostPid -or $newSummary.nodes -lt 1 -or (Read-RoundCount) -ne $rounds) {
         throw 'Host recovery did not preserve the game and database round.'
-    }
-    $replayed = Invoke-RestMethod "$base/api/research/status"
-    if ($replayed.storage -ne 'ready' -or $replayed.round -ne $journal.round -or $replayed.journal -ne $journal.journal -or
-        $replayed.journalFormat -ne $journal.journalFormat -or $replayed.recoveredEntries -lt 2 -or
-        $replayed.truncatedBytes -ne 0 -or !$replayed.totals.balanced) {
-        throw 'The restarted Host did not replay the round journal from the bundle state.'
     }
     [IO.File]::WriteAllText((Join-Path $state 'stop.request'), 'stop')
     if (!$launcher.WaitForExit($stopTimeoutMs) -or $launcher.ExitCode -ne 0) {
@@ -109,7 +93,7 @@ try {
     if (!(Select-String -LiteralPath $gameLogs -SimpleMatch 'Shutdown complete' -Quiet)) {
         throw 'DreamDaemon did not run the game shutdown path.'
     }
-    Write-Host "BLUEMOON_WINDOWS_PASS nodes=$($summary.nodes) restored=$($newSummary.nodes) rounds=$rounds journalRecords=$($replayed.recoveredEntries)"
+    Write-Host "BLUEMOON_WINDOWS_PASS nodes=$($summary.nodes) restored=$($newSummary.nodes) rounds=$rounds"
 }
 finally {
     if (!$launcher.HasExited -and (Test-Path -LiteralPath $state)) {

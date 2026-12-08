@@ -49,6 +49,23 @@
     var/list/last_result
     var/list/discovered = list()
 
+/datum/smoke_research
+    var/points = 7
+    var/revision = 1
+
+/// Minimal DM provider fixture for testing delivery across a Host reconnect.
+/datum/netdm_command_handler/smoke_research/execute(datum/smoke_research/target, list/item)
+    if(!istype(target))
+        return "wrong_target"
+    var/list/arguments = item["payload"]
+    if(arguments?["node"] != "engineering" || arguments?["quote"] != 3)
+        return "invalid_purchase"
+    if(target.revision == 1)
+        target.points -= arguments["quote"]
+        target.revision++
+    return list("result" = list("outcome" = "researched", "node" = arguments["node"],
+        "revision" = target.revision, "price" = arguments["quote"], "available" = target.points))
+
 /datum/netdm_command_handler/smoke_power/execute(datum/smoke_pump/target, list/item)
     if(!istype(target))
         return "wrong_target"
@@ -82,6 +99,7 @@
     var/datum/netdm_effect_dispatcher/dispatcher = new
     var/datum/smoke_sensor/sensor = new
     var/datum/smoke_display/display = new
+    var/datum/smoke_research/research = new
     var/sensor_id
     var/display_id
 
@@ -120,23 +138,28 @@
     var/list/stats = reply?["game"]
     return stats?["nodes"]
 
-/datum/netdm_world_smoke/proc/check_research_income(replay)
-    var/storage_id = "smoke-storage"
-    var/point_type = "General Research"
-    if(!replay)
-        var/list/node = list("id" = "base", "prereqs" = list(), "designs" = list(), "costs" = list("[point_type]" = 0), "starting" = TRUE)
-        if(!ok(bridge.research("research_catalog", list("catalog" = "smoke-catalog", "chunk" = 0, "chunks" = 1, "pointTypes" = list(point_type), "nodes" = list(node)))))
-            return "catalog"
-        if(!ok(bridge.research("research_storage", list("storage" = storage_id, "generation" = "1", "domain" = "station", "action" = "register"))))
-            return "storage registration"
-    var/list/grant = list("storage" = storage_id, "generation" = "1", "points" = list("[point_type]" = "7000"))
-    var/list/income = response(bridge.research("research_income", list("interval" = "1", "grants" = list(grant))))
-    var/list/statuses = income?["result"]?["statuses"]
-    if(!income?["ok"] || length(statuses) != 1 || statuses[1] != (replay ? "duplicate" : "ok"))
-        return "income deduplication: [json_encode(income)]"
-    var/list/state = response(bridge.research("research_state", list("storage" = storage_id)))
-    if(!state?["ok"] || state["result"]?["availableMilli"]?[point_type] != "7000")
-        return "wallet balance: [json_encode(state)]"
+/datum/netdm_world_smoke/proc/check_research_delivery()
+    var/datum/smoke_console/console = new
+    var/server_id = registry.register(research)
+    var/console_id = registry.register(console)
+    var/server_generation = registry.generation_of(server_id)
+    var/console_generation = registry.generation_of(console_id)
+    dispatcher.reset_cursor()
+    dispatcher.allow_command("research.server", "research", new /datum/netdm_command_handler/smoke_research)
+    dispatcher.allow_result("research", new /datum/netdm_effect_handler/smoke_console_result, "research.server")
+    if(!ok(bridge.endpoint_attach(server_id, server_generation, b)) || !ok(bridge.endpoint_attach(console_id, console_generation, a)))
+        return "attach"
+    if(!ok(bridge.service_register(server_id, server_generation, "research.smoke", "research.server", "research.status", 1)))
+        return "register"
+    if(!ok(bridge.invoke(console_id, console_generation, "research.smoke", "research", "buy", list("node" = "engineering", "quote" = 3))))
+        return "invoke"
+    var/deadline = world.time + 50
+    while(!console.results && world.time < deadline)
+        drain_inbox()
+        sleep(1)
+    if(console.last_outcome != "applied" || console.last_result?["available"] != 4 ||
+        console.last_result?["revision"] != 2 || research.points != 4)
+        return "DM research result: [json_encode(console.last_result)]"
     return null
 
 /datum/netdm_world_smoke/proc/synchronize(snapshot_id)
@@ -555,7 +578,7 @@
         return "initial [problem]"
     if(!deliver("initial-packet"))
         return "initial delivery"
-    problem = check_research_income(FALSE)
+    problem = check_research_delivery()
     if(problem)
         return "initial research [problem]"
     world.log << "NETDM_WORLD_INITIAL_READY"
@@ -590,7 +613,7 @@
         return "reconnected [problem]"
     if(!deliver("reconnected-packet"))
         return "delivery after resnapshot"
-    problem = check_research_income(TRUE)
+    problem = check_research_delivery()
     if(problem)
         return "recovered research [problem]"
     world.log << "NETDM_WORLD_RESEARCH_RECOVERED"

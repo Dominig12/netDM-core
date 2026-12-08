@@ -74,7 +74,7 @@ function Invoke-Next([hashtable] $Fields) {
     return Read-Frame $owner
 }
 
-function Get-Status { (Invoke-RestMethod "http://127.0.0.1:$httpPort/api/research/status" -TimeoutSec 10).background }
+function Get-Status { (Invoke-RestMethod "http://127.0.0.1:$httpPort/api/host-services/status" -TimeoutSec 10).background }
 
 # Every delivery waiting for DM is taken and acknowledged, as the bridge would. Returns them.
 function Receive-All {
@@ -186,7 +186,7 @@ try {
     $random = [Random]::new(1410)
     $results = @()
     foreach ($rate in $Rates) {
-        $null = Invoke-RestMethod -Method Post "http://127.0.0.1:$httpPort/api/research/background/reset" -TimeoutSec 10
+        $null = Invoke-RestMethod -Method Post "http://127.0.0.1:$httpPort/api/host-services/background/reset" -TimeoutSec 10
         Start-Sleep -Milliseconds 100
         $hostProcess.Refresh()
         $cpuBefore = $hostProcess.TotalProcessorTime

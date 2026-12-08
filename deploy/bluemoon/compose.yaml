@@ -33,7 +33,7 @@ services:
   ipc-init:
     image: ${BLUEMOON_IMAGE_PREFIX:-netdm-local/bluemoon}-host:${BLUEMOON_RELEASE:-p1}
     user: '0:0'
-    # The Host runs as 1654: it owns the IPC session directory and the research journal.
+    # The Host user owns the IPC session and Shell checkpoint directories.
     entrypoint: [/usr/bin/install, -d, -m, '0770', -o, '1654', -g, '1654', /run/netdm/session, /var/lib/netdm/research]
     volumes: [ipc:/run/netdm, research:/var/lib/netdm/research]
     network_mode: none
@@ -53,10 +53,8 @@ services:
       NETDM_SOCKET_PATH: /run/netdm/session/core.sock
       NetDM__Deployment: 'true'
       NetDM__ReadinessPort: '5088'
-      # One durable journal per round; recreating the container keeps it (P5).
+      # Retain the existing volume path for Shell checkpoints and legacy journal migration.
       NetDM__ResearchDirectory: /var/lib/netdm/research
-      # P13 network life is opt-in: the deployment keeps it off unless the environment asks for it.
-      NetDM__NetLife: ${NETDM_NET_LIFE:-0}
     volumes: [ipc:/run/netdm, research:/var/lib/netdm/research]
     networks: [backend]
     healthcheck:
@@ -77,12 +75,9 @@ services:
       netdm: {condition: service_healthy}
     environment:
       NETDM_IPC_MODE: v1
-      NETDM_OBSERVE: '1'
       NETDM_SOCKET_PATH: /run/netdm/session/core.sock
       NETDM_SERVER_ID: ${BLUEMOON_SERVER_ID:-bluemoon}
-      # P13: the network-space layer stays off in a normal deployment; both flags are opt-in.
-      NETDM_NET_LIFE: ${NETDM_NET_LIFE:-0}
-      NETDM_NET_IMMERSION: ${NETDM_NET_IMMERSION:-0}
+      NETDM_RESEARCH_IMPORT: ${NETDM_RESEARCH_IMPORT:-}
     secrets: [db_password]
     volumes: [ipc:/run/netdm, game-config:/game/config, game-data:/game/data]
     networks: [backend, edge]

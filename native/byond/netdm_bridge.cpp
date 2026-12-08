@@ -269,7 +269,7 @@ bool start() {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_started.load(std::memory_order_acquire)) return true;
     const char* configured = std::getenv("NETDM_IPC_MODE");
-    const std::string_view mode = configured ? configured : "legacy";
+    const std::string_view mode = configured ? configured : "v1";
     if (mode != "v1" && mode != "legacy") return false;
     g_framed = mode == "v1";
 #ifndef _WIN32

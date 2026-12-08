@@ -74,17 +74,19 @@ public sealed record HostDefinition(
     MemoryComponent? Memory = null,
     StorageComponent? Storage = null,
     SecurityComponent? Security = null,
-    ServicesComponent? Services = null)
+    ServicesComponent? Services = null,
+    string? EndpointType = null,
+    string? DisplayName = null)
 {
     /// <summary>
     /// Stable digest of the declaration; two registrations with the same digest are idempotent. Computed
     /// on read so a record copy made with <c>with</c> never carries a stale digest.
     /// </summary>
-    public string Digest => DigestOf(Name, Class, Network, Compute, Memory, Storage, Security, Services);
+    public string Digest => DigestOf(Name, Class, Network, Compute, Memory, Storage, Security, Services, EndpointType, DisplayName);
 
     private static string DigestOf(string hostName, HostClass hostClass, NetworkComponent? network,
         ComputeComponent? compute, MemoryComponent? memory, StorageComponent? storage,
-        SecurityComponent? security, ServicesComponent? services)
+        SecurityComponent? security, ServicesComponent? services, string? endpointType, string? displayName)
     {
         var text = new StringBuilder(192)
             .Append(hostName).Append('|').Append((byte)hostClass).Append('|')
@@ -98,6 +100,8 @@ public sealed record HostDefinition(
             .Append(security is null ? "-" : $"{(byte)security.Profile},{security.MaxServices},{security.MaxPresences},{(security.IntrusionDetection ? 1 : 0)}")
             .Append('|')
             .Append(services?.Canonical() ?? "-")
+            .Append('|').Append(endpointType)
+            .Append('|').Append(displayName)
             .ToString();
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
     }
@@ -117,7 +121,9 @@ public sealed record HostSnapshot(
     ServicesComponent? Services,
     bool Powered,
     bool Operational,
-    long RegisteredAtMilliseconds)
+    long RegisteredAtMilliseconds,
+    string? EndpointType = null,
+    string? DisplayName = null)
 {
     /// <summary>Whether the host accepts work at all right now: the lifecycle gate everything else checks.</summary>
     public bool Available => Powered && Operational;
@@ -153,7 +159,8 @@ public sealed class HostRegistry(ISimulationClock clock, HostRegistryOptions? op
 
         public HostSnapshot Snapshot() => new(Id, Generation, Definition.Name, Definition.Class,
             Definition.Network, Definition.Compute, Definition.Memory, Definition.Storage,
-            Definition.Security, Definition.Services, Powered, Operational, RegisteredAt);
+            Definition.Security, Definition.Services, Powered, Operational, RegisteredAt,
+            Definition.EndpointType, Definition.DisplayName);
     }
 
     private readonly HostRegistryOptions _options = options ?? new HostRegistryOptions();

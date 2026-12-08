@@ -1,0 +1,198 @@
+{
+  "command": "diagnose",
+  "requestSchema": "station.diagnose_request",
+  "families": [
+    {
+      "serviceType": "camera.access",
+      "key": "camera",
+      "schema": "station.camera_state",
+      "label": "Камера",
+      "fields": [
+        { "name": "sampledAt", "type": "integer", "required": true, "min": 0, "label": "Время замера" },
+        { "name": "online", "type": "boolean", "required": true, "label": "Камера активна" },
+        { "name": "networkAvailable", "type": "boolean", "required": true, "label": "Сеть камер доступна" },
+        { "name": "emp", "type": "boolean", "required": true, "label": "Авария после ЭМИ" },
+        { "name": "reason", "type": "enum", "required": true, "values": ["ready", "offline", "no_power", "damaged", "emp", "denied"], "label": "Состояние" }
+      ]
+    },
+    {
+      "serviceType": "pda.messenger",
+      "key": "messenger",
+      "schema": "station.messenger_state",
+      "label": "Мессенджер",
+      "fields": [
+        { "name": "sampledAt", "type": "integer", "required": true, "min": 0, "label": "Время замера" },
+        { "name": "running", "type": "boolean", "required": true, "label": "Устройство включено" },
+        { "name": "receiving", "type": "boolean", "required": true, "label": "Приём сообщений" },
+        { "name": "hasProgram", "type": "boolean", "required": true, "label": "Программа установлена" },
+        { "name": "reason", "type": "enum", "required": true, "values": ["ready", "offline", "no_program"], "label": "Состояние" }
+      ]
+    },
+    {
+      "serviceType": "radio.receiver",
+      "key": "radio",
+      "schema": "station.radio_state",
+      "label": "Радиоприёмник",
+      "fields": [
+        { "name": "sampledAt", "type": "integer", "required": true, "min": 0, "label": "Время замера" },
+        { "name": "enabled", "type": "boolean", "required": true, "label": "Приёмник включён" },
+        { "name": "allFrequencies", "type": "boolean", "required": true, "label": "Все частоты" },
+        { "name": "frequency", "type": "integer", "required": false, "min": 0, "label": "Единственная частота" },
+        { "name": "reason", "type": "enum", "required": true, "values": ["ready", "disabled", "no_power", "damaged", "deaf"], "label": "Состояние" }
+      ]
+    },
+    {
+      "serviceType": "atmos.telemetry",
+      "key": "sensor",
+      "schema": "station.atmos_sensor_state",
+      "label": "Датчик атмосферы",
+      "fields": [
+        { "name": "sampledAt", "type": "integer", "required": true, "min": 0, "label": "Время замера" },
+        { "name": "hasSample", "type": "boolean", "required": true, "label": "Есть замер" },
+        { "name": "pressureKPa", "type": "number", "required": false, "min": 0, "max": 1000000, "label": "Давление, кПа" },
+        { "name": "temperatureK", "type": "number", "required": false, "min": 0, "max": 1000000, "label": "Температура, K" },
+        { "name": "reason", "type": "enum", "required": true, "values": ["ready", "no_sample", "no_power", "damaged"], "label": "Состояние" }
+      ]
+    },
+    {
+      "serviceType": "machine.door",
+      "key": "door",
+      "schema": "station.door_state",
+      "label": "Дверь",
+      "fields": [
+        { "name": "sampledAt", "type": "integer", "required": true, "min": 0, "label": "Время замера" },
+        { "name": "open", "type": "boolean", "required": true, "label": "Открыта" },
+        { "name": "bolted", "type": "boolean", "required": true, "label": "На засове" },
+        { "name": "powered", "type": "boolean", "required": true, "label": "Есть питание" },
+        { "name": "reason", "type": "enum", "required": true, "values": ["ready", "no_power", "damaged", "maintenance", "emp"], "label": "Состояние" }
+      ]
+    },
+    {
+      "serviceType": "research.server",
+      "key": "server",
+      "schema": "station.research_state",
+      "label": "R&D-сервер",
+      "fields": [
+        { "name": "sampledAt", "type": "integer", "required": true, "min": 0, "label": "Время замера" },
+        { "name": "working", "type": "boolean", "required": true, "label": "Сервер работает" },
+        { "name": "points", "type": "integer", "required": true, "min": 0, "label": "Очки" },
+        { "name": "nodes", "type": "integer", "required": true, "min": 0, "label": "Известные узлы" },
+        { "name": "reason", "type": "enum", "required": true, "values": ["ready", "no_power", "damaged", "maintenance", "no_web"], "label": "Состояние" }
+      ]
+    },
+    {
+      "serviceType": "station.smes",
+      "key": "smes",
+      "schema": "station.smes_state",
+      "label": "СМЕС",
+      "fields": [
+        { "name": "sampledAt", "type": "integer", "required": true, "min": 0, "label": "Время замера" },
+        { "name": "chargePercent", "type": "number", "required": true, "min": 0, "max": 100, "label": "Заряд, %" },
+        { "name": "charging", "type": "boolean", "required": true, "label": "Принимает питание" },
+        { "name": "supplying", "type": "boolean", "required": true, "label": "Подаёт питание" },
+        { "name": "reason", "type": "enum", "required": true, "values": ["ready", "damaged", "maintenance", "emp", "no_terminal"], "label": "Состояние" }
+      ]
+    },
+    {
+      "serviceType": "atmos.pump",
+      "key": "gas_pump",
+      "schema": "station.gas_pump_state",
+      "label": "Газовый насос",
+      "fields": [
+        { "name": "sampledAt", "type": "integer", "required": true, "min": 0, "label": "Время замера" },
+        { "name": "enabled", "type": "boolean", "required": true, "label": "Насос включён" },
+        { "name": "targetPressure", "type": "number", "required": true, "min": 0, "label": "Уставка, кПа" },
+        { "name": "operational", "type": "boolean", "required": true, "label": "Работоспособен" },
+        { "name": "reason", "type": "enum", "required": true, "values": ["ready", "no_power", "damaged", "maintenance", "emp", "disabled"], "label": "Состояние" }
+      ]
+    },
+    {
+      "serviceType": "station.power",
+      "key": "power",
+      "schema": "station.power_state",
+      "label": "АПЦ",
+      "fields": [
+        { "name": "sampledAt", "type": "integer", "required": true, "min": 0, "label": "Время замера" },
+        { "name": "operating", "type": "boolean", "required": true, "label": "АПЦ работает" },
+        { "name": "charge", "type": "integer", "required": true, "min": 0, "label": "Заряд" },
+        { "name": "maxCharge", "type": "integer", "required": true, "min": 0, "label": "Ёмкость" },
+        { "name": "reason", "type": "enum", "required": true, "values": ["ready", "offline", "maintenance", "no_cell"], "label": "Состояние" }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "serviceType": "atmos.pump",
+      "key": "gas_pump",
+      "command": "set_pump_power",
+      "label": "Задать питание насоса",
+      "kind": "control",
+      "requiredAccess": ["ACCESS_ATMOSPHERICS"],
+      "result": [
+        { "name": "enabled", "type": "boolean", "required": true, "label": "Насос включён" },
+        { "name": "targetPressure", "type": "number", "required": true, "min": 0, "label": "Уставка, кПа" }
+      ],
+      "args": [
+        { "name": "enabled", "type": "boolean", "required": true, "label": "Включить" }
+      ]
+    },
+    {
+      "serviceType": "ntnet.relay",
+      "key": "relay",
+      "command": "set_enabled",
+      "label": "Включить или выключить реле",
+      "kind": "control",
+      "requiredAccess": ["ACCESS_NETWORK"],
+      "result": [
+        { "name": "enabled", "type": "boolean", "required": true, "label": "Реле включено" },
+        { "name": "operational", "type": "boolean", "required": true, "label": "Реле работает" }
+      ],
+      "args": [
+        { "name": "enabled", "type": "boolean", "required": true, "label": "Включить" }
+      ]
+    },
+    {
+      "serviceType": "ntnet.relay",
+      "key": "relay",
+      "command": "restart",
+      "label": "Перезапустить реле после перегрузки",
+      "kind": "control",
+      "requiredAccess": ["ACCESS_NETWORK"],
+      "result": [
+        { "name": "overloaded", "type": "boolean", "required": true, "label": "Перегрузка" },
+        { "name": "operational", "type": "boolean", "required": true, "label": "Реле работает" }
+      ],
+      "args": []
+    },
+    {
+      "serviceType": "station.power",
+      "key": "power",
+      "command": "triage",
+      "label": "Восстановить рубильник АПЦ",
+      "kind": "control",
+      "requiredAccess": ["ACCESS_ENGINE"],
+      "result": [
+        { "name": "operating", "type": "boolean", "required": true, "label": "АПЦ работает" },
+        { "name": "charge", "type": "integer", "required": true, "min": 0, "label": "Заряд" }
+      ],
+      "args": []
+    }
+  ],
+  "reasons": {
+    "ready": "Готово к работе",
+    "offline": "Не отвечает",
+    "denied": "Доступ запрещён",
+    "device_unavailable": "Устройство сейчас не может выполнить команду",
+    "no_power": "Нет питания",
+    "damaged": "Повреждено",
+    "maintenance": "На обслуживании",
+    "emp": "Авария после ЭМИ",
+    "disabled": "Отключено",
+    "deaf": "Не слушает частоты",
+    "no_sample": "Замеров ещё нет",
+    "no_program": "Программа не установлена",
+    "no_web": "Нет исследовательской сети",
+    "no_cell": "Нет аккумулятора",
+    "no_terminal": "Силовой терминал не подключён"
+  }
+}

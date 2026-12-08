@@ -102,9 +102,8 @@ public sealed partial class NetworkSpaceService
         {
             // A failed attempt is noisy: the cooldown is longer, and the event is named (or masked) in the feed.
             HackChallenges[presence.Owner] = challenge with { CooldownUntil = now + HackFailedCooldownMs };
-            if (LifeEnabled)
-                Record("hack_failed", new NodeId(ulong.Parse(challenge.Target, CultureInfo.InvariantCulture)),
-                    OperatorName(presence), "неудачный взлом узла");
+            Record("hack_failed", new NodeId(ulong.Parse(challenge.Target, CultureInfo.InvariantCulture)),
+                OperatorName(presence), "неудачный взлом узла");
             return JsonSerializer.SerializeToElement(new { status = "failed", retryIn = HackFailedCooldownMs / 1000 });
         }
         HackChallenges.Remove(presence.Owner);
@@ -114,9 +113,8 @@ public sealed partial class NetworkSpaceService
         ring.Insert(0, key);
         while (ring.Count > MaxHackKeys)
             ring.RemoveAt(ring.Count - 1);
-        if (LifeEnabled)
-            Record("hack", new NodeId(ulong.Parse(key.Node, CultureInfo.InvariantCulture)), OperatorName(presence),
-                "получил доступ к узлу");
+        Record("hack", new NodeId(ulong.Parse(key.Node, CultureInfo.InvariantCulture)), OperatorName(presence),
+            "получил доступ к узлу");
         return JsonSerializer.SerializeToElement(new
         {
             status = "ok", node = key.Node, label = key.Label, expiresIn = HackKeyTtlMs / 1000,
@@ -139,9 +137,8 @@ public sealed partial class NetworkSpaceService
         }
         var purpose = arguments.TryGetProperty("purpose", out var purposeValue) && purposeValue.ValueKind == JsonValueKind.String
             ? purposeValue.GetString() : "node";
-        if (LifeEnabled)
-            Record("key_use", new NodeId(ulong.Parse(key.Node, CultureInfo.InvariantCulture)), OperatorName(presence),
-                $"использовал доступ ({purpose})");
+        Record("key_use", new NodeId(ulong.Parse(key.Node, CultureInfo.InvariantCulture)), OperatorName(presence),
+            $"использовал доступ ({purpose})");
         return JsonSerializer.SerializeToElement(new { status = "ok", node = key.Node, label = key.Label, purpose });
     }
 

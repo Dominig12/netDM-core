@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using NetDM.Core;
 using NetDM.Services;
+using NetRun.Content;
 using NetRun.Core;
 using NetRun.Observability;
 using NetRun.Runtime;
@@ -22,6 +23,7 @@ internal sealed partial class NetRunHostService : BackgroundService, INetRunTran
     private readonly ISimulationClock _clock;
     private Guid _round;
     private readonly NetRunProjector _projector;
+    private readonly ShellCommandService _shell;
     private readonly GameNetworkService _game;
     private readonly ILogger<NetRunHostService> _log;
     private readonly Dictionary<string, PrincipalId> _principals = new(StringComparer.Ordinal);
@@ -33,7 +35,7 @@ internal sealed partial class NetRunHostService : BackgroundService, INetRunTran
     // Lock order: this gate, then the transport session gate, then the service runtime gate. Nothing in
     // the transport knows about NETRUN, so the order cannot be reversed.
     public NetRunHostService(GameNetworkService game, ILogger<NetRunHostService> log, ISimulationClock clock,
-        NetRunProjector projector)
+        NetRunProjector projector, GameplayContent content)
     {
         ArgumentNullException.ThrowIfNull(game);
         ArgumentNullException.ThrowIfNull(log);
@@ -43,6 +45,7 @@ internal sealed partial class NetRunHostService : BackgroundService, INetRunTran
         _log = log;
         _clock = clock;
         _projector = projector;
+        _shell = content.Shell;
         _runtime = CreateRuntime();
         _programs = new ProgramScheduler(_clock, _runtime.Actions);
     }
@@ -50,6 +53,8 @@ internal sealed partial class NetRunHostService : BackgroundService, INetRunTran
     private NetRunRuntime CreateRuntime()
     {
         var runtime = new NetRunRuntime(_clock);
+        runtime.Actions.Register(new RemotePumpAction(enabled: true));
+        runtime.Actions.Register(new RemotePumpAction(enabled: false));
         runtime.Actions.AttachTransport(this);
         runtime.Actions.AttachRange(this);
         runtime.AttachRoutePlanner(this);

@@ -13,12 +13,15 @@ namespace NetDM.Host.Transport;
 public sealed class GameNetworkService : IHostedService, IAsyncDisposable, IGameNetwork
 {
     /// <summary>Topology, transport and services share one runtime and reset together.</summary>
-    internal sealed record Session(SharedMediumNetwork Medium, RadioPacketTransport Packets, ServiceRuntime Services) : IGameSession;
+    internal sealed record Session(SharedMediumNetwork Medium, RadioPacketTransport Packets, ServiceRuntime Services) : IGameSession
+    {
+        public NetworkInteractionTools Commands { get; } = new(Services);
+    }
 
     private readonly SchemaRegistry _schemas;
     internal NetworkBotBehaviorRegistry BotBehaviors { get; }
     /// <summary>
-    /// Research servers keep their state in the Host: their commands are answered here, not by DM.
+    /// Host-provided commands share this session with commands delivered to game endpoints.
     /// A message server relays to every recipient from one endpoint, so an endpoint may run 32
     /// operations at once instead of 8.
     /// </summary>
@@ -52,14 +55,20 @@ public sealed class GameNetworkService : IHostedService, IAsyncDisposable, IGame
         BotBehaviors = new NetworkBotBehaviorRegistry(botBehaviors);
         // Names and handlers share one DI registration: adding a Host-provided feature
         // no longer requires editing the GameNetworkService service-type list.
-        var types = new HashSet<string>(StringComparer.Ordinal) { NetDM.Host.Research.ResearchHost.ServiceType };
+        var types = new HashSet<string>(StringComparer.Ordinal);
+        var hostTypes = new List<string>();
+        var hostCommands = new List<(string ServiceType, string Command)>();
         foreach (var extension in hostServices ?? [])
         {
             if (!ServiceNames.IsValid(extension.ServiceType) || !types.Add(extension.ServiceType))
                 throw new ArgumentException($"Duplicate or invalid Host service type '{extension.ServiceType}'.");
+            if (extension.Commands is { } commands)
+                hostCommands.AddRange(commands.Select(command => (extension.ServiceType, command)));
+            else
+                hostTypes.Add(extension.ServiceType);
         }
         _serviceOptions = new ServiceRuntimeOptions(
-            HostProvidedTypes: types.ToArray(), MaxActiveOperationsPerEndpoint: 32);
+            HostProvidedTypes: hostTypes, MaxActiveOperationsPerEndpoint: 32, HostProvidedCommands: hostCommands);
         _session = CreateSession();
         _scheduler = scheduler;
         _application = application;
@@ -367,11 +376,12 @@ public sealed class GameNetworkService : IHostedService, IAsyncDisposable, IGame
 
     /// <summary>Command to one instance: request leg now, result leg after the provider's ACK.</summary>
     public InvokeResult Invoke(EndpointKey initiator, string instance, string command, string idempotencyKey,
-        JsonElement arguments, int? timeoutTicks, PacketTrafficClass trafficClass)
+        JsonElement arguments, int? timeoutTicks, PacketTrafficClass trafficClass, string? commandAccess = null)
     {
         var session = Current;
-        var result = session.Services.Invoke(initiator, instance, command, idempotencyKey, arguments,
-            timeoutTicks, trafficClass);
+        var result = session.Commands.Send(new NetworkToolActor(initiator, CommandAccess: commandAccess),
+            new NetworkToolRequest(NetworkToolKind.Invoke, instance, command, idempotencyKey, arguments, Traffic: trafficClass),
+            timeoutTicks);
         DrainSubmissions(session);
         return result;
     }
@@ -380,7 +390,8 @@ public sealed class GameNetworkService : IHostedService, IAsyncDisposable, IGame
     /// Admits an effect against the same stream that passed the pipe fence. The intent sequence belongs to the sender.
     /// </summary>
     internal InvokeResult InvokeScoped(Guid streamId, EndpointKey initiator, string instance, string command,
-        long intent, string idempotencyKey, JsonElement arguments, int? timeoutTicks, PacketTrafficClass trafficClass)
+        long intent, string idempotencyKey, JsonElement arguments, int? timeoutTicks, PacketTrafficClass trafficClass,
+        string? commandAccess = null)
     {
         Session session;
         InvokeResult result;
@@ -389,8 +400,9 @@ public sealed class GameNetworkService : IHostedService, IAsyncDisposable, IGame
             session = Current;
             if (session.Packets.ReceiptStreamId != streamId)
                 return new InvokeResult(ServiceStatus.StaleSequence, null);
-            result = session.Services.InvokeScoped(initiator, instance, command, intent, idempotencyKey,
-                arguments, timeoutTicks, trafficClass);
+            result = session.Commands.Send(new NetworkToolActor(initiator, CommandAccess: commandAccess),
+                new NetworkToolRequest(NetworkToolKind.Invoke, instance, command, idempotencyKey, arguments, Traffic: trafficClass),
+                timeoutTicks, intent);
         }
         DrainSubmissions(session);
         return result;
@@ -407,7 +419,8 @@ public sealed class GameNetworkService : IHostedService, IAsyncDisposable, IGame
             var nodes = session.Medium.Snapshot.Physical.Nodes;
             if (!nodes.ContainsKey(permit.Source) || !nodes.ContainsKey(permit.Target))
                 return new InvokeResult(ServiceStatus.UnknownNode, null);
-            result = session.Services.InvokeTrusted(initiator, instance, command, idempotencyKey, arguments, permit);
+            result = session.Commands.Send(new NetworkToolActor(initiator),
+                new NetworkToolRequest(NetworkToolKind.Invoke, instance, command, idempotencyKey, arguments), permit: permit);
         }
         DrainSubmissions(session);
         return result;
