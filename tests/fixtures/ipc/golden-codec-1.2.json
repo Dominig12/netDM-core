@@ -1,0 +1,112 @@
+{
+  "contract": "netdm-ipc",
+  "version": "1.2",
+  "purpose": "Operation fields captured from generated DM calls and sent through the Host IPC parser. The Host test replaces representative deck and target IDs with the published IDs.",
+  "cases": [
+    {
+      "name": "endpoint_attach",
+      "wire": {
+        "op": "endpoint_attach",
+        "endpoint": "golden-door",
+        "generation": "26",
+        "a": "2",
+        "domain": "station"
+      }
+    },
+    {
+      "name": "service_register",
+      "wire": {
+        "op": "service_register",
+        "endpoint": "golden-door",
+        "generation": "26",
+        "instance": "door.golden",
+        "serviceType": "machine.door",
+        "schema": "machine.door_state",
+        "major": 1,
+        "minor": 0,
+        "discoverScope": "domain",
+        "subscribeScope": "domain",
+        "invokeScope": "domain"
+      }
+    },
+    {
+      "name": "invoke_effect",
+      "wire": {
+        "op": "invoke_effect",
+        "endpoint": "effect-console",
+        "generation": "1",
+        "instance": "effect-door",
+        "command": "set_state",
+        "idempotencyKey": "effect-1",
+        "arguments": { "press": "golden-press", "state": "open" },
+        "intent": 100,
+        "timeoutTicks": 60,
+        "trafficClass": 1
+      }
+    },
+    {
+      "name": "presence_enter",
+      "gameOnly": true,
+      "wire": {
+        "op": "netrun_presence",
+        "payload": {
+          "principal": "golden-op",
+          "endpoint": "golden-door",
+          "generation": 26,
+          "session": 1,
+          "action": "enter",
+          "host": 5
+        }
+      }
+    },
+    {
+      "name": "presence_leave",
+      "gameOnly": true,
+      "wire": {
+        "op": "netrun_presence",
+        "payload": {
+          "principal": "golden-op",
+          "endpoint": "golden-door",
+          "generation": 26,
+          "session": 1,
+          "action": "leave"
+        }
+      }
+    },
+    {
+      "name": "operator_execute",
+      "gameOnly": true,
+      "wire": {
+        "op": "netrun_execute",
+        "payload": {
+          "principal": "nrtester",
+          "endpoint": "nr-op",
+          "generation": 1,
+          "session": 1,
+          "operator": 1,
+          "action": "device.door.open",
+          "target": 6,
+          "doorAccess": 1,
+          "intent": 102
+        }
+      }
+    },
+    {
+      "name": "operator_preset",
+      "gameOnly": true,
+      "wire": {
+        "op": "netrun_program",
+        "payload": {
+          "principal": "nrtester",
+          "endpoint": "nr-op",
+          "generation": 1,
+          "session": 1,
+          "preset": "close",
+          "target": 6,
+          "doorAccess": 1,
+          "intent": 103
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,1 @@
+/datum/unit_test/netdm_observe/area_map/door_station

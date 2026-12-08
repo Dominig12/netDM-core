@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>NetRun.Content</RootNamespace>
+    <AssemblyName>NetRun.Content</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../NetDM.Core/NetDM.Core.csproj" />
+    <ProjectReference Include="../NetDM.Services/NetDM.Services.csproj" />
+    <ProjectReference Include="../NetRun.Runtime/NetRun.Runtime.csproj" />
+  </ItemGroup>
+
+</Project>
