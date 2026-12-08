@@ -1,0 +1,843 @@
+{
+  "contract": "netdm-ipc",
+  "description": "Single source of truth for the netDM DM<->Host IPC 1.2 wire contract: protocol constants, the operation set with its DM bridge procs and JSON fields, the closed list of transport error codes and the module ownership of control-plane families. Generated files: src/NetDM.Services/Contracts/IpcContract.g.cs, dm/netdm_bridge_ops.g.dm, dm/netdm_ipc_version.g.dm and (with -GameRepository) MOLOT-BlueMoon-Station code/modules/netdm/{netdm_bridge_ops.g.dm,netdm_ipc_version.g.dm}. Regenerate with scripts/gen-ipc-contract.ps1; never edit the generated files.",
+  "errorCodes": [
+    "already_negotiated",
+    "busy",
+    "catalog_mismatch",
+    "catalog_out_of_order",
+    "catalog_unavailable",
+    "conflict",
+    "forbidden",
+    "game_not_ready",
+    "idempotency_conflict",
+    "insufficient_points",
+    "invalid_class",
+    "invalid_json",
+    "invalid_payload",
+    "invalid_request",
+    "invalid_request_id",
+    "invalid_security",
+    "invalid_service",
+    "invalid_services",
+    "invalid_session_identity",
+    "invalid_status",
+    "journal_failed",
+    "life_disabled",
+    "limit_exceeded",
+    "node_id_budget_exceeded",
+    "node_id_reused",
+    "owner_busy",
+    "owner_required",
+    "research_unavailable",
+    "response_too_large",
+    "sequence_mismatch",
+    "stale_generation",
+    "stale_sequence",
+    "storage_destroyed",
+    "storage_unavailable",
+    "stream_changed",
+    "transfer_closed",
+    "unknown",
+    "unknown_action",
+    "unknown_command",
+    "unknown_disk",
+    "unknown_endpoint",
+    "unknown_goal",
+    "unknown_node",
+    "unknown_op",
+    "unknown_operation",
+    "unknown_service",
+    "unknown_storage",
+    "unknown_transfer",
+    "unsupported_protocol",
+    "unsupported_schema"
+  ],
+  "errorCodeScope": "Closed list of the codes the IPC transport, session and IHostIpcModule control planes put in a frame's error field: PipeHostedService request/session rejections, the generic module envelope, the ServiceStatus and ResearchStatus wire codes (ServiceNames.Code) and the literal refusal codes of the research, network_life and netrun modules. NETRUN registry status enums (HostStatus, AuthorizationStatus, ProgramStatus, ...) travel verbatim in status/reason fields of their own answers and are not mirrored here.",
+  "moduleOwners": {
+    "network_life": {
+      "module": "NetworkLifeIpcModule",
+      "operations": ["network_life"],
+      "requiresNetworkReady": false
+    },
+    "netrun": {
+      "module": "NetRunIpcModule",
+      "operations": [
+        "netrun_actions",
+        "netrun_agent",
+        "netrun_destroy",
+        "netrun_execute",
+        "netrun_grant",
+        "netrun_host",
+        "netrun_knowledge",
+        "netrun_life",
+        "netrun_lifecycle",
+        "netrun_panel",
+        "netrun_presence",
+        "netrun_principal",
+        "netrun_program",
+        "netrun_program_stop",
+        "netrun_revoke",
+        "netrun_service",
+        "netrun_state",
+        "netrun_view"
+      ],
+      "requiresNetworkReady": false
+    }
+  },
+  "operations": [
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "negotiate",
+      "fields": [
+        { "const": 1, "json": "protocolMajor", "kind": "const" },
+        { "dm": "protocol_minor", "json": "protocolMinor", "kind": "int" },
+        { "dm": "server_id", "json": "serverId", "kind": "text" },
+        { "dm": "round_epoch", "json": "roundEpoch", "kind": "text" }
+      ],
+      "name": "hello",
+      "wiredIn": "once"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "snapshot_begin",
+      "fields": [
+        { "dm": "snapshot_id", "json": "snapshotId", "kind": "text" },
+        { "dm": "chunk_count", "json": "chunkCount", "kind": "int" },
+        { "dm": "fact_count", "json": "factCount", "kind": "int" },
+        { "dm": "fact_sequence", "json": "factSequence", "kind": "text" },
+        { "default": null, "dm": "profile", "json": "profile", "kind": "text" }
+      ],
+      "name": "snapshot_begin",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "snapshot_chunk",
+      "fields": [
+        { "dm": "snapshot_id", "json": "snapshotId", "kind": "text" },
+        { "dm": "chunk_index", "json": "chunkIndex", "kind": "int" },
+        { "dm": "facts_json", "json": "factsJson", "kind": "json" },
+        { "dm": "digest", "json": "digest", "kind": "text" }
+      ],
+      "name": "snapshot_chunk",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "snapshot_commit",
+      "fields": [
+        { "dm": "snapshot_id", "json": "snapshotId", "kind": "text" },
+        { "dm": "digest", "json": "digest", "kind": "text" }
+      ],
+      "name": "snapshot_commit",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "snapshot_ready",
+      "fields": [
+        { "dm": "snapshot_id", "json": "snapshotId", "kind": "text" },
+        { "dm": "fact_sequence", "json": "factSequence", "kind": "text" }
+      ],
+      "name": "snapshot_ready",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "area_update_begin",
+      "fields": [
+        { "dm": "snapshot_id", "json": "snapshotId", "kind": "text" },
+        { "dm": "update_id", "json": "updateId", "kind": "text" },
+        { "dm": "chunk_count", "json": "chunkCount", "kind": "int" },
+        { "dm": "fact_count", "json": "factCount", "kind": "int" },
+        { "dm": "fact_sequence", "json": "factSequence", "kind": "text" }
+      ],
+      "name": "area_update_begin",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "area_update_chunk",
+      "fields": [
+        { "dm": "snapshot_id", "json": "snapshotId", "kind": "text" },
+        { "dm": "update_id", "json": "updateId", "kind": "text" },
+        { "dm": "chunk_index", "json": "chunkIndex", "kind": "int" },
+        { "dm": "facts_json", "json": "factsJson", "kind": "json" },
+        { "dm": "digest", "json": "digest", "kind": "text" }
+      ],
+      "name": "area_update_chunk",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "area_update_commit",
+      "fields": [
+        { "dm": "snapshot_id", "json": "snapshotId", "kind": "text" },
+        { "dm": "update_id", "json": "updateId", "kind": "text" },
+        { "dm": "digest", "json": "digest", "kind": "text" }
+      ],
+      "name": "area_update_commit",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "world_delta",
+      "fields": [
+        { "dm": "snapshot_id", "json": "snapshotId", "kind": "text" },
+        { "dm": "fact_sequence", "json": "factSequence", "kind": "text" },
+        { "dm": "changes", "json": "changes", "kind": "list" }
+      ],
+      "name": "world_delta",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "topology_view",
+      "fields": [
+        { "dm": "z", "json": "z", "kind": "int" },
+        { "default": null, "dm": "since_version", "json": "sinceVersion", "kind": "text", "optional": true },
+        { "default": 2048, "dm": "max_nodes", "json": "maxNodes", "kind": "int" }
+      ],
+      "name": "topology_view",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "heartbeat",
+      "fields": [
+        { "dm": "snapshot_id", "json": "snapshotId", "kind": "text" },
+        { "dm": "fact_sequence", "json": "factSequence", "kind": "text" }
+      ],
+      "name": "heartbeat",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "endpoint_attach",
+      "fields": [
+        { "dm": "endpoint_id", "json": "endpoint", "kind": "text" },
+        { "dm": "generation", "json": "generation", "kind": "u64text" },
+        { "dm": "node_id", "json": "a", "kind": "text" },
+        { "default": "station", "dm": "domain", "json": "domain", "kind": "text" }
+      ],
+      "name": "endpoint_attach",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "endpoint_detach",
+      "fields": [
+        { "dm": "endpoint_id", "json": "endpoint", "kind": "text" },
+        { "dm": "generation", "json": "generation", "kind": "u64text" }
+      ],
+      "name": "endpoint_detach",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "service_register",
+      "fields": [
+        { "dm": "endpoint_id", "json": "endpoint", "kind": "text" },
+        { "dm": "generation", "json": "generation", "kind": "u64text" },
+        { "dm": "instance", "json": "instance", "kind": "text" },
+        { "dm": "service_type", "json": "serviceType", "kind": "text" },
+        { "dm": "schema", "json": "schema", "kind": "text" },
+        { "dm": "major", "json": "major", "kind": "int" },
+        { "default": 0, "dm": "minor", "json": "minor", "kind": "int" },
+        { "default": "domain", "dm": "discover", "json": "discoverScope", "kind": "text" },
+        { "default": "domain", "dm": "subscribe", "json": "subscribeScope", "kind": "text" },
+        { "default": "domain", "dm": "invoke", "json": "invokeScope", "kind": "text" }
+      ],
+      "name": "service_register",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "invoke_effect",
+      "fields": [
+        { "dm": "endpoint_id", "json": "endpoint", "kind": "text" },
+        { "dm": "generation", "json": "generation", "kind": "u64text" },
+        { "dm": "instance", "json": "instance", "kind": "text" },
+        { "dm": "command", "json": "command", "kind": "text" },
+        { "dm": "idempotency_key", "json": "idempotencyKey", "kind": "text" },
+        { "dm": "arguments", "json": "arguments", "kind": "list" },
+        { "dm": "intent", "json": "intent", "kind": "int" },
+        { "default": 50, "dm": "timeout_ticks", "json": "timeoutTicks", "kind": "int" },
+        { "default": true, "dm": "interactive", "json": "trafficClass", "kind": "int", "wire": "interactive ? 1 : 0" }
+      ],
+      "name": "invoke_effect",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "invoke",
+      "fields": [
+        { "dm": "endpoint_id", "json": "endpoint", "kind": "text" },
+        { "dm": "generation", "json": "generation", "kind": "u64text" },
+        { "dm": "instance", "json": "instance", "kind": "text" },
+        { "dm": "command", "json": "command", "kind": "text" },
+        { "dm": "idempotency_key", "json": "idempotencyKey", "kind": "text" },
+        { "dm": "arguments", "json": "arguments", "kind": "list" },
+        { "default": 50, "dm": "timeout_ticks", "json": "timeoutTicks", "kind": "int" },
+        { "default": true, "dm": "interactive", "json": "trafficClass", "kind": "int", "wire": "interactive ? 1 : 0" },
+        { "dm": "command_access", "json": "commandAccess", "kind": "text", "optional": true },
+        { "dm": "intent", "json": "intent", "kind": "int", "optional": true }
+      ],
+      "name": "invoke",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "command_status",
+      "fields": [
+        { "dm": "endpoint_id", "json": "endpoint", "kind": "text" },
+        { "dm": "generation", "json": "generation", "kind": "u64text" },
+        { "dm": "operation_id", "json": "operationId", "kind": "text" }
+      ],
+      "name": "command_status",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "discover",
+      "fields": [
+        { "dm": "endpoint_id", "json": "endpoint", "kind": "text" },
+        { "dm": "generation", "json": "generation", "kind": "u64text" },
+        { "dm": "service_type", "json": "serviceType", "kind": "text" },
+        { "dm": "scan_key", "json": "scanKey", "kind": "text" },
+        { "default": true, "dm": "interactive", "json": "trafficClass", "kind": "int", "wire": "interactive ? 1 : 0" }
+      ],
+      "name": "discover",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "subscribe",
+      "fields": [
+        { "dm": "endpoint_id", "json": "endpoint", "kind": "text" },
+        { "dm": "generation", "json": "generation", "kind": "u64text" },
+        { "dm": "key", "json": "key", "kind": "text" },
+        { "dm": "instance", "json": "instance", "kind": "text" },
+        { "dm": "schema", "json": "schema", "kind": "text" },
+        { "dm": "major", "json": "major", "kind": "int" },
+        { "dm": "projection", "json": "projection", "kind": "text" },
+        { "default": "latest_value", "dm": "mode", "json": "mode", "kind": "text" },
+        { "default": 1, "dm": "max_pending", "json": "maxPending", "kind": "int" }
+      ],
+      "name": "subscribe",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "unsubscribe",
+      "fields": [
+        { "dm": "endpoint_id", "json": "endpoint", "kind": "text" },
+        { "dm": "generation", "json": "generation", "kind": "u64text" },
+        { "dm": "key", "json": "key", "kind": "text" }
+      ],
+      "name": "unsubscribe",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "publish",
+      "fields": [
+        { "dm": "endpoint_id", "json": "endpoint", "kind": "text" },
+        { "dm": "generation", "json": "generation", "kind": "u64text" },
+        { "dm": "instance", "json": "instance", "kind": "text" },
+        { "dm": "producer_sequence", "json": "producerSequence", "kind": "u64text" },
+        { "dm": "payload", "json": "payload", "kind": "list" },
+        { "default": 30, "dm": "timeout_ticks", "json": "timeoutTicks", "kind": "int" },
+        { "default": true, "dm": "interactive", "json": "trafficClass", "kind": "int", "wire": "interactive ? 1 : 0" }
+      ],
+      "name": "publish",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "delivery_poll",
+      "fields": [
+        { "default": "0", "dm": "after_sequence", "json": "afterSequence", "kind": "text" },
+        { "default": 16, "dm": "limit", "json": "limit", "kind": "int" }
+      ],
+      "name": "delivery_poll",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "delivery_ack",
+      "fields": [
+        { "dm": "acks", "json": "acks", "kind": "list" }
+      ],
+      "name": "delivery_ack",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "delivery_status",
+      "fields": [
+        { "dm": "delivery_id", "json": "deliveryId", "kind": "text" }
+      ],
+      "name": "delivery_status",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "dm2host",
+      "dmProc": "request_receipts",
+      "fields": [
+        { "dm": "cursor", "json": "afterSequence", "kind": "text" },
+        { "dm": "limit", "json": "limit", "kind": "int" },
+        { "dm": "stream_id", "json": "streamId", "kind": "text", "optional": true, "param": false }
+      ],
+      "name": "packet_receipts",
+      "wiredIn": "once"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "network_life",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "network_life",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "netrun",
+      "family": "netrun",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "netrun_principal",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "netrun",
+      "family": "netrun",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "netrun_host",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "netrun",
+      "family": "netrun",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "netrun_destroy",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "netrun",
+      "family": "netrun",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "netrun_lifecycle",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "netrun",
+      "family": "netrun",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "netrun_grant",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "netrun",
+      "family": "netrun",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "netrun_revoke",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "netrun",
+      "family": "netrun",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "netrun_actions",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "netrun",
+      "family": "netrun",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "netrun_execute",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "netrun",
+      "family": "netrun",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "netrun_knowledge",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "netrun",
+      "family": "netrun",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "netrun_view",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "netrun",
+      "family": "netrun",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "netrun_panel",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "netrun",
+      "family": "netrun",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "netrun_program",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "netrun",
+      "family": "netrun",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "netrun_program_stop",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "netrun",
+      "family": "netrun",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "netrun_life",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "netrun",
+      "family": "netrun",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "netrun_presence",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "netrun",
+      "family": "netrun",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "netrun_agent",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "netrun",
+      "family": "netrun",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "netrun_service",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["molot"],
+      "direction": "dm2host",
+      "dmProc": "netrun",
+      "family": "netrun",
+      "fields": [
+        { "dm": "payload", "json": "payload", "kind": "list" }
+      ],
+      "name": "netrun_state",
+      "wiredIn": "staged"
+    },
+    {
+      "copies": ["core"],
+      "direction": "dm2host",
+      "dmProc": "game_add_node",
+      "fields": [
+        { "dm": "node_id", "json": "a", "kind": "text" },
+        { "dm": "x", "json": "x", "kind": "int" },
+        { "dm": "y", "json": "y", "kind": "int" },
+        { "default": 0, "dm": "z", "json": "z", "kind": "int" }
+      ],
+      "name": "game_add_node",
+      "wiredIn": "legacy"
+    },
+    {
+      "copies": ["core"],
+      "direction": "dm2host",
+      "dmProc": "game_remove_node",
+      "fields": [
+        { "dm": "node_id", "json": "a", "kind": "text" }
+      ],
+      "name": "game_remove_node",
+      "wiredIn": "legacy"
+    },
+    {
+      "copies": ["core"],
+      "direction": "dm2host",
+      "dmProc": "game_move_node",
+      "fields": [
+        { "dm": "node_id", "json": "a", "kind": "text" },
+        { "dm": "x", "json": "x", "kind": "int" },
+        { "dm": "y", "json": "y", "kind": "int" },
+        { "default": 0, "dm": "z", "json": "z", "kind": "int" }
+      ],
+      "name": "game_move_node",
+      "wiredIn": "legacy"
+    },
+    {
+      "copies": ["core"],
+      "direction": "dm2host",
+      "dmProc": "game_connect",
+      "fields": [
+        { "dm": "from_id", "json": "a", "kind": "text" },
+        { "dm": "to_id", "json": "b", "kind": "text" },
+        { "default": 1, "dm": "cost", "json": "cost", "kind": "int" }
+      ],
+      "name": "game_connect",
+      "wiredIn": "legacy"
+    },
+    {
+      "copies": ["core"],
+      "direction": "dm2host",
+      "dmProc": "game_disconnect",
+      "fields": [
+        { "dm": "from_id", "json": "a", "kind": "text" },
+        { "dm": "to_id", "json": "b", "kind": "text" }
+      ],
+      "name": "game_disconnect",
+      "wiredIn": "legacy"
+    },
+    {
+      "copies": ["core"],
+      "direction": "dm2host",
+      "dmProc": "game_batch",
+      "fields": [
+        { "dm": "changes", "json": "changes", "kind": "list" }
+      ],
+      "name": "game_batch",
+      "wiredIn": "legacy"
+    },
+    {
+      "copies": ["core"],
+      "direction": "dm2host",
+      "dmProc": "game_stats",
+      "fields": [],
+      "name": "game_stats",
+      "wiredIn": "legacy"
+    },
+    {
+      "copies": ["core"],
+      "direction": "dm2host",
+      "dmProc": "game_reset",
+      "fields": [],
+      "name": "game_reset",
+      "wiredIn": "legacy"
+    },
+    {
+      "copies": ["core"],
+      "direction": "dm2host",
+      "dmProc": "game_radio",
+      "fields": [
+        { "dm": "node_id", "json": "a", "kind": "text" },
+        { "default": 14, "dm": "range", "json": "range", "kind": "int" },
+        { "default": 1, "dm": "channel", "json": "channel", "kind": "int" },
+        { "default": true, "dm": "enabled", "json": "enabled", "kind": "bool" }
+      ],
+      "name": "game_radio",
+      "wiredIn": "legacy"
+    },
+    {
+      "copies": ["core"],
+      "direction": "dm2host",
+      "dmProc": "packet_send",
+      "fields": [
+        { "dm": "from_id", "json": "a", "kind": "text" },
+        { "dm": "to_id", "json": "b", "kind": "text" },
+        { "dm": "bytes", "json": "bytes", "kind": "int" },
+        { "dm": "request_id", "json": "requestId", "kind": "text" },
+        { "default": true, "dm": "interactive", "json": "trafficClass", "kind": "int", "wire": "interactive ? 1 : 0" },
+        { "default": 30, "dm": "timeout_ticks", "json": "timeoutTicks", "kind": "int" }
+      ],
+      "name": "packet_send",
+      "wiredIn": "legacy"
+    },
+    {
+      "copies": ["core"],
+      "direction": "dm2host",
+      "dmProc": "packet_cancel",
+      "fields": [
+        { "dm": "packet_id", "json": "packetId", "kind": "text" },
+        { "dm": "stream_id", "json": "streamId", "kind": "text", "param": false }
+      ],
+      "name": "packet_cancel",
+      "requires": ["stream_id"],
+      "wiredIn": "legacy"
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "host2dm",
+      "name": "welcome",
+      "repliesTo": ["hello"],
+      "wireKeys": ["id", "nextSequence", "ok", "session", "streamId"]
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "host2dm",
+      "name": "stage_ack",
+      "repliesTo": [
+        "snapshot_begin",
+        "snapshot_chunk",
+        "snapshot_commit",
+        "snapshot_ready",
+        "area_update_begin",
+        "area_update_chunk",
+        "area_update_commit",
+        "world_delta"
+      ],
+      "wireKeys": ["id", "lastFactSequence", "nextChunk", "ok", "snapshotId", "streamId", "updateId"]
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "host2dm",
+      "name": "submission",
+      "repliesTo": ["packet_send"],
+      "wireKeys": ["id", "ok", "streamId", "submission"]
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "host2dm",
+      "name": "receipt_page",
+      "repliesTo": ["packet_receipts"],
+      "wireKeys": ["id", "ok", "receiptPage"]
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "host2dm",
+      "name": "game_status",
+      "repliesTo": ["game_stats"],
+      "wireKeys": ["game", "id", "ok"]
+    },
+    {
+      "copies": ["core", "molot"],
+      "direction": "host2dm",
+      "name": "error",
+      "repliesTo": ["*"],
+      "wireKeys": ["error", "id", "nextSequence", "ok", "streamId"]
+    }
+  ],
+  "procAliases": [
+    {
+      "copies": ["core", "molot"],
+      "dmProc": "delivery_status_message",
+      "fields": [
+        { "dm": "message_id", "json": "messageId", "kind": "text" }
+      ],
+      "operation": "delivery_status",
+      "wiredIn": "staged"
+    }
+  ],
+  "protocol": {
+    "frameBodyBytes": 1048576,
+    "helloFrameTimeoutSeconds": 5,
+    "legacyFrameBodyBytes": 61440,
+    "legacyReceiptPageLimit": 256,
+    "legacyRequestBytes": 65536,
+    "major": 1,
+    "maxChunkFacts": 128,
+    "maxChunks": 2048,
+    "maxConnections": 16,
+    "maxDeliveryPageBytes": 262144,
+    "maxDeltaFacts": 65536,
+    "maxFacts": 262144,
+    "maxFrameBytes": 1048576,
+    "maxPendingResponseBytes": 16777216,
+    "maxPendingResponses": 256,
+    "maxViewBytes": 921600,
+    "maxViewNodes": 20000,
+    "maxWriteBatchBytes": 524288,
+    "minor": 2,
+    "ownerFrameTimeoutSeconds": 30,
+    "pipeBufferBytes": 524288,
+    "receiptPageLimit": 32,
+    "responseWriteTimeoutSeconds": 5
+  },
+  "version": "1.2"
+}

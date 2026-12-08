@@ -16,7 +16,11 @@ dotnet run --project tests/NetDM.SmokeTests -c Release
 dotnet run --project src/NetDM.Host -c Release
 ```
 
-Open **http://127.0.0.1:5087/** to use **Network Observatory**.
+Open **http://127.0.0.1:5080/** to use **Network Observatory** (benchmark developer host, ADR-0008/D-017).
+The game host on **http://127.0.0.1:5087/** keeps read-only diagnostic APIs (`/api/health`,
+`/api/game/*`, `/api/scheduler`) and no Observatory UI.
+
+Testing catalogue (automated checks, the BlueMoon stand, in-game scenarios): [docs/testing-guide.ru.md](docs/testing-guide.ru.md). All automated checks: `pwsh -File scripts/check-all.ps1 -Only all`.
 
 The host runs a local HTTP dashboard and an independent local named-pipe server
 (`netdm-core`). The HTTP server is **loopback-only** and unauthenticated;
@@ -59,14 +63,14 @@ attenuation, real map wiring, network security, or packet-level traffic.
 ```bash
 curl http://127.0.0.1:5087/api/health
 curl http://127.0.0.1:5087/api/metrics
-curl 'http://127.0.0.1:5087/api/map?minX=0&minY=0&maxX=300&maxY=300'
-curl http://127.0.0.1:5087/api/history
+curl 'http://127.0.0.1:5080/api/map?minX=0&minY=0&maxX=300&maxY=300'
+curl http://127.0.0.1:5080/api/history
 
-curl -X POST http://127.0.0.1:5087/api/benchmark/start \
+curl -X POST http://127.0.0.1:5080/api/benchmark/start \
   -H 'Content-Type: application/json' \
   -d '{"nodes":2500,"routesPerSecond":300,"movesPerSecond":120,"linkChangesPerSecond":4,"durationSeconds":60,"seed":1337}'
 
-curl -X POST http://127.0.0.1:5087/api/benchmark/stop
+curl -X POST http://127.0.0.1:5080/api/benchmark/stop
 ```
 
 ### Named pipe (bridge prototype)
@@ -148,12 +152,12 @@ decided only after profiling realistic dynamic workloads.
 ### Comparison API
 
 ```bash
-curl -X POST http://127.0.0.1:5087/api/comparison/start \
+curl -X POST http://127.0.0.1:5080/api/comparison/start \
   -H 'Content-Type: application/json' \
   -d '{"nodes":10000,"routes":160,"viewportQueries":120,"moveBatches":32,"seed":1337}'
 
-curl http://127.0.0.1:5087/api/comparison
-curl -X POST http://127.0.0.1:5087/api/comparison/stop
+curl http://127.0.0.1:5080/api/comparison
+curl -X POST http://127.0.0.1:5080/api/comparison/stop
 ```
 
 The comparison builds **its own isolated synthetic graph** so the live network
@@ -605,7 +609,7 @@ per-command profiling of DreamDaemon or x86 bridge overhead.
 ### Example
 
 ```bash
-curl -X POST http://127.0.0.1:5087/api/benchmark/start \
+curl -X POST http://127.0.0.1:5080/api/benchmark/start \
   -H 'Content-Type: application/json' \
   -d '{"nodes":10000,"routesPerSecond":1000,"movesPerSecond":0,"linkChangesPerSecond":0,"durationSeconds":60,"seed":1337,"wirelessEnabled":true,"radioModel":"shared","radioRange":14,"mediumBytesPerTick":8192,"sharedSearch":"astar","packetTransportEnabled":true}'
 curl http://127.0.0.1:5087/api/packets
@@ -1037,6 +1041,63 @@ The new dense index trades additional snapshot-update work/memory for
 faster read-side searches; measure actual movement rate, original
 route throughput, p95, allocations, GC, and packet delivery before
 changing the default.
+
+## M24 — Native Win32 bridge for BYOND DreamDaemon
+
+**Experimental branch:** `feature/byond-native-bridge`, stacked on PR #24.
+The bridge is **not** a managed .NET DLL loaded inside DreamDaemon:
+`native/byond/netdm_byond.dll` compiles for **Windows x86 / Win32** and
+exports the classic BYOND `call_ext()` string ABI (`__cdecl`,
+`char* function(unsigned argc, char* argv[])`). Its six exports are:
+`netdm_init`, `netdm_send`, `netdm_poll`, `netdm_status`,
+`netdm_reconnect` and `netdm_shutdown`. The native shim owns a bounded
+worker/thread and
+queues, not the game/network simulation; it only connects to local
+`\\.\pipe\netdm-core`. DreamDaemon **never waits for named-pipe
+reads or expensive A*** in its main loop. It can enqueue a JSON command
+and drain a bounded count of responses per tick.
+
+**Build:** `pwsh -File native/byond/build.ps1` downloads a pinned 32-bit
+MinGW-w64 toolchain once into `native/byond/toolchain` (Git ignores
+`toolchain/`, `build/` and `out/`), builds `netdm_byond.dll` and the
+32-bit `netdm_bridge_test.exe`, and verifies the i386 PE machine, the six
+exports and the absence of MinGW runtime DLL dependencies. Visual Studio,
+Docker and a system compiler are not required; `-Destination` copies the
+result, `-Offline`/`-ToolchainArchive` support air-gapped machines. The
+Visual Studio CMake path and the Docker cross-build
+(`scripts/build-bridge-mingw.ps1`) remain available.
+
+The actual network simulation runs in a dedicated 64-bit NetDM.Host
+`GameNetworkService` (not in the benchmark): an isolated graph,
+`SharedMediumNetwork`, `RadioPacketTransport` with per-request receipt
+history and 100-ms `PacketTickRunner`, and bounded reroute CPU work
+through the global scheduler. Named-pipe JSON-line operations:
+- `game_add_node`, `game_remove_node`, `game_move_node`,
+  `game_connect`, `game_disconnect`, `game_batch`, `game_radio`
+- `packet_send` (asynchronous route calculation, packet-slot lease,
+  explicit acceptance), `packet_receipts` (cursor/gap), `packet_cancel`
+  (stream-scoped), `game_stats`
+
+The previous `route`, `stats`, `batch` and legacy topology commands
+are unchanged and operate on the separate original observational
+runtime; gameplay commands must use `game_*`.
+
+**BYOND inclusion:** `#include "dm/netdm_bridge.dm"`. Instantiate
+`/datum/netdm_bridge`, call `initialize()`, then `request()`,
+`game_add_node()`, `game_radio()`, `packet_send()` and
+`request_receipts()`; drain via `pump()` from a normal SS13 subsystem
+tick. The instance has callbacks for submission, delivery, disconnect
+and resynchronization; it does **not** silently retry potentially
+non-idempotent requests after a dropped connection. See
+[Native bridge usage and protocol](docs/byond-bridge.md).
+
+**Verification:** Windows GitHub Actions cross-builds the Win32 DLL and
+runs a **real 32-bit test executable** using the exact exported ABI,
+against a separately running 64-bit NetDM.Host: two live radio nodes,
+packet submission, response correlation and final delivery receipt.
+Linux and Windows managed tests remain required. This is stronger than
+just compiling a DLL, but DreamDaemon compilation/runtime must still
+be verified on the target server with BYOND installed.
 
 ## M23 — Correlated packet operation outcomes (Core API)
 

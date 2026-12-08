@@ -1,0 +1,15 @@
+// NETDM_SMOKE_SHIMS: the minimal BYOND world does not include the game's macro
+// layer, so the canonical shared DM files get the same names before they are
+// included below. Only tests/byond-world uses these; the game build uses its own.
+#ifndef PROC_REF
+#define PROC_REF(X) (.proc/##X)
+#endif
+#ifndef INVOKE_ASYNC
+#define INVOKE_ASYNC(proc_owner, proc_path, proc_arguments...) call(proc_owner, proc_path)(##proc_arguments)
+#endif
+#include "bridge-path.dm"
+#include "netdm_ipc_version.g.dm"
+#include "netdm_bridge.dm"
+#include "netdm_bridge_ops.g.dm"
+#include "netdm_services.dm"
+#include "smoke.dm"

@@ -2,12 +2,16 @@
 set -euo pipefail
 
 base="http://127.0.0.1:5087"
+# The benchmark surface lives in its own developer process (ADR-0008).
+bench="http://127.0.0.1:5080"
 log_file="${RUNNER_TEMP:-/tmp}/netdm-host.log"
 dotnet run --project src/NetDM.Host --configuration Release --no-build >"$log_file" 2>&1 &
 host_pid=$!
+dotnet run --project src/NetDM.BenchmarkHost --configuration Release --no-build >>"$log_file" 2>&1 &
+bench_pid=$!
 cleanup() {
-  kill "$host_pid" 2>/dev/null || true
-  wait "$host_pid" 2>/dev/null || true
+  kill "$host_pid" "$bench_pid" 2>/dev/null || true
+  wait "$host_pid" "$bench_pid" 2>/dev/null || true
 }
 trap cleanup EXIT
 trap 'cat "$log_file" >&2' ERR
@@ -18,21 +22,31 @@ for i in $(seq 1 30); do
 done
 
 curl -fsS "$base/api/health" | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="ok"'
-curl -fsS "$base/" > "${RUNNER_TEMP:-/tmp}/netdm-index.html"
+for i in $(seq 1 30); do
+  if curl -fsS "$bench/api/health" >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+curl -fsS "$bench/api/health" | python3 -c 'import json,sys; assert json.load(sys.stdin)["role"]=="benchmarks"'
+# ADR-0008/D-017: the Observatory is served by the benchmark host; the game host
+# keeps read-only diagnostic APIs and must not serve a benchmark UI.
+curl -fsS "$bench/" > "${RUNNER_TEMP:-/tmp}/netdm-index.html"
 grep -q 'Network Observatory' "${RUNNER_TEMP:-/tmp}/netdm-index.html"
 grep -q 'CPU Work Scheduler' "${RUNNER_TEMP:-/tmp}/netdm-index.html"
-curl -fsS "$base/app.js" > "${RUNNER_TEMP:-/tmp}/netdm-app.js"
+grep -q 'RUN ALL THREE SCENARIOS' "${RUNNER_TEMP:-/tmp}/netdm-index.html"
+curl -fsS "$bench/app.js" > "${RUNNER_TEMP:-/tmp}/netdm-app.js"
 grep -q 'fitMap' "${RUNNER_TEMP:-/tmp}/netdm-app.js"
-node --check src/NetDM.Host/wwwroot/app.js
+node --check src/NetDM.BenchmarkHost/wwwroot/app.js
+game_ui="$(curl -sS -o /dev/null -w '%{http_code}' "$base/app.js")"
+test "$game_ui" = "404" || { echo "Game host still serves the Observatory UI ($game_ui); it belongs to the benchmark host" >&2; exit 1; }
 
 
 # Run an isolated comparison before starting the live workload. It validates every
 # alternative route against baseline cost and verifies the resulting path in-core.
-curl -fsS -X POST "$base/api/comparison/start" \
+curl -fsS -X POST "$bench/api/comparison/start" \
   -H 'Content-Type: application/json' \
   -d '{"nodes":160,"routes":20,"viewportQueries":20,"moveBatches":4,"seed":7331}' >/dev/null
 for i in $(seq 1 25); do
-  curl -fsS "$base/api/comparison" > "${RUNNER_TEMP:-/tmp}/netdm-comparison.json"
+  curl -fsS "$bench/api/comparison" > "${RUNNER_TEMP:-/tmp}/netdm-comparison.json"
   status="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["status"])' "${RUNNER_TEMP:-/tmp}/netdm-comparison.json")"
   if [[ "$status" == "complete" ]]; then break; fi
   if [[ "$status" == "failed" ]]; then
@@ -56,16 +70,22 @@ assert report["movement"]["batches"] == 4, report
 print("Cold-cache routing + spatial + CSR comparison: PASS")
 PY
 
-curl -fsS -X POST "$base/api/benchmark/start" \
+curl -fsS -X POST "$bench/api/benchmark/start" \
   -H 'Content-Type: application/json' \
   -d '{"nodes":100,"routesPerSecond":40,"movesPerSecond":20,"linkChangesPerSecond":2,"durationSeconds":9,"seed":1337}' \
   >/dev/null
 sleep 4
 
-curl -fsS "$base/api/metrics" > "${RUNNER_TEMP:-/tmp}/netdm-metrics.json"
+curl -fsS "$bench/api/metrics" > "${RUNNER_TEMP:-/tmp}/netdm-metrics.json"
 curl -fsS "$base/api/health" | python3 -c 'import sys,json; d=json.load(sys.stdin); assert d["processId"]>0,d'
-curl -fsS "$base/api/map?minX=-10&minY=-10&maxX=150&maxY=150&limit=1000" > "${RUNNER_TEMP:-/tmp}/netdm-map.json"
-curl -fsS "$base/api/history" > "${RUNNER_TEMP:-/tmp}/netdm-history.json"
+for route in /api/benchmark /api/benchmark-suite /api/comparison /api/history /api/packets; do
+  code="$(curl -sS -o /dev/null -w '%{http_code}' "$base$route")"
+  test "$code" = "404" || { echo "Game host still serves $route ($code); benchmark tooling belongs in NetDM.BenchmarkHost" >&2; exit 1; }
+done
+code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$base/api/benchmark/start")"
+test "$code" = "404" || { echo "Game host still accepts benchmark start ($code)" >&2; exit 1; }
+curl -fsS "$bench/api/map?minX=-10&minY=-10&maxX=150&maxY=150&limit=1000" > "${RUNNER_TEMP:-/tmp}/netdm-map.json"
+curl -fsS "$bench/api/history" > "${RUNNER_TEMP:-/tmp}/netdm-history.json"
 
 python3 - <<'PY'
 import json, os
@@ -85,23 +105,23 @@ assert v["totalNodes"] == 100 and v["displayedNodes"] > 0, v
 assert len(v["edges"]) > 0, v
 assert isinstance(v["nodes"][0]["id"], str), v
 assert len(h) > 0 and h[-1]["actualRoutesPerSecond"] >= 0, h
-print("Host HTTP + benchmark + visualizer integration: PASS")
+print("Game and benchmark HTTP surfaces: PASS")
 PY
-curl -fsS -X POST "$base/api/benchmark/stop" >/dev/null
+curl -fsS -X POST "$bench/api/benchmark/stop" >/dev/null
 
 # Run a second scenario: radio links follow motion and temporary outages.
 # This is a real DynamicRadioNetwork, not a cosmetic map animation.
 for i in $(seq 1 20); do
-  state="$(curl -fsS "$base/api/metrics" | python3 -c 'import json,sys;print(json.load(sys.stdin)["benchmark"]["status"])')"
+  state="$(curl -fsS "$bench/api/metrics" | python3 -c 'import json,sys;print(json.load(sys.stdin)["benchmark"]["status"])')"
   if [[ "$state" == "stopped" || "$state" == "complete" ]]; then break; fi
   sleep 1
 done
-curl -fsS -X POST "$base/api/benchmark/start" \
+curl -fsS -X POST "$bench/api/benchmark/start" \
   -H 'Content-Type: application/json' \
   -d '{"nodes":100,"routesPerSecond":40,"movesPerSecond":90,"linkChangesPerSecond":40,"durationSeconds":9,"seed":2601,"wirelessEnabled":true,"radioRange":14}' >/dev/null
 sleep 4
-curl -fsS "$base/api/metrics" > "${RUNNER_TEMP:-/tmp}/netdm-radio-metrics.json"
-curl -fsS "$base/api/history" > "${RUNNER_TEMP:-/tmp}/netdm-radio-history.json"
+curl -fsS "$bench/api/metrics" > "${RUNNER_TEMP:-/tmp}/netdm-radio-metrics.json"
+curl -fsS "$bench/api/history" > "${RUNNER_TEMP:-/tmp}/netdm-radio-history.json"
 python3 - <<'PY'
 import json, os
 dir=os.environ.get("RUNNER_TEMP","/tmp")
@@ -119,22 +139,22 @@ assert any(x["radioLinks"] > 0 for x in h), h
 assert any(x["radioLinksRemovedPerSecond"] > 0 for x in h), h
 print("Dynamic radio benchmark / topology churn / telemetry: PASS")
 PY
-curl -fsS -X POST "$base/api/benchmark/stop" >/dev/null
+curl -fsS -X POST "$bench/api/benchmark/stop" >/dev/null
 
 # Shared-medium model: a dense radio network remains sparse in the physical graph.
 # The routing engine discovers neighbors lazily and reserves a per-channel airtime budget.
 for i in $(seq 1 20); do
-  status="$(curl -fsS "$base/api/metrics" | python3 -c 'import sys,json;print(json.load(sys.stdin)["benchmark"]["status"])')"
+  status="$(curl -fsS "$bench/api/metrics" | python3 -c 'import sys,json;print(json.load(sys.stdin)["benchmark"]["status"])')"
   if [[ "$status" == "stopped" || "$status" == "complete" ]]; then break; fi
   sleep 1
 done
-curl -fsS -X POST "$base/api/benchmark/start" \
+curl -fsS -X POST "$bench/api/benchmark/start" \
   -H 'Content-Type: application/json' \
   -d '{"nodes":180,"routesPerSecond":60,"movesPerSecond":30,"linkChangesPerSecond":6,"durationSeconds":9,"seed":632,"wirelessEnabled":true,"radioModel":"shared","radioRange":128,"mediumBytesPerTick":512}' >/dev/null
 sleep 4
-curl -fsS "$base/api/metrics" > "${RUNNER_TEMP:-/tmp}/netdm-shared-metrics.json"
-curl -fsS "$base/api/map?minX=-20&minY=-20&maxX=180&maxY=180&limit=1000" > "${RUNNER_TEMP:-/tmp}/netdm-shared-map.json"
-curl -fsS "$base/api/history" > "${RUNNER_TEMP:-/tmp}/netdm-shared-history.json"
+curl -fsS "$bench/api/metrics" > "${RUNNER_TEMP:-/tmp}/netdm-shared-metrics.json"
+curl -fsS "$bench/api/map?minX=-20&minY=-20&maxX=180&maxY=180&limit=1000" > "${RUNNER_TEMP:-/tmp}/netdm-shared-map.json"
+curl -fsS "$bench/api/history" > "${RUNNER_TEMP:-/tmp}/netdm-shared-history.json"
 python3 - <<'PY'
 import json, os
 directory=os.environ.get("RUNNER_TEMP","/tmp")
@@ -169,25 +189,32 @@ assert all(sample["schedulerQueued"]>=0 for sample in h),h
 assert all(sample["rejectedTooLargePerSecond"]>=0 for sample in h),h
 print("Shared-medium routing / domain cells / airtime diagnostics: PASS")
 PY
-curl -fsS -X POST "$base/api/benchmark/stop" >/dev/null
+curl -fsS -X POST "$bench/api/benchmark/stop" >/dev/null
 
-# The same scheduler is shared by IPC routes and background benchmark queries.
-curl -fsS "$base/api/scheduler" > "${RUNNER_TEMP:-/tmp}/netdm-scheduler.json"
+# ADR-0008: the benchmark developer host owns the scheduler that runs the synthetic
+# workload. The game host has its own scheduler; it is covered by host-ipc.ps1.
+curl -fsS "$bench/api/scheduler" > "${RUNNER_TEMP:-/tmp}/netdm-scheduler.json"
+curl -fsS "$base/api/scheduler" > "${RUNNER_TEMP:-/tmp}/netdm-game-scheduler.json"
 python3 - <<'PY'
 import json, os
-p=os.path.join(os.environ.get("RUNNER_TEMP","/tmp"),"netdm-scheduler.json")
-with open(p,encoding="utf-8") as f: s=json.load(f)
+root=os.environ.get("RUNNER_TEMP","/tmp")
+def load(name):
+    with open(os.path.join(root,name),encoding="utf-8") as f: return json.load(f)
+s=load("netdm-scheduler.json")
+g=load("netdm-game-scheduler.json")
 assert 1 <= s["workers"] <= 8, s
 assert 0 <= s["running"] <= s["workers"], s
 assert 0 <= s["queued"] <= 256 and s["peakQueued"] <= 256, s
 assert s["accepted"] > 0 and s["completed"] > 0, s
 assert s["rejected"] >= 0 and s["queueWaitP95Us"] >= 0, s
 assert s["budgetMillisecondsPer100Ms"] == 65, s
-print("Global scheduled routing / bounded backlog / telemetry: PASS")
+assert 1 <= g["workers"] <= 8 and g["accepted"] >= 0, g
+assert g["budgetMillisecondsPer100Ms"] == 65, g
+print("Benchmark scheduled routing / bounded backlog / telemetry: PASS")
 PY
 
 # Admission accounting must be independent of scheduler completion.
-curl -fsS "$base/api/metrics" > "${RUNNER_TEMP:-/tmp}/netdm-load-metrics.json"
+curl -fsS "$bench/api/metrics" > "${RUNNER_TEMP:-/tmp}/netdm-load-metrics.json"
 python3 - <<'PY'
 import json, os
 path=os.path.join(os.environ.get("RUNNER_TEMP","/tmp"),"netdm-load-metrics.json")
@@ -201,7 +228,7 @@ PY
 # One click in the dashboard starts the same server-owned suite. Exercise the
 # entire three-stage lifecycle and verify each download independently.
 grep -q 'RUN ALL THREE SCENARIOS' "${RUNNER_TEMP:-/tmp}/netdm-index.html"
-curl -fsS -X POST "$base/api/benchmark-suite/start" \
+curl -fsS -X POST "$bench/api/benchmark-suite/start" \
   -H 'Content-Type: application/json' \
   -d '{"nodes":90,"routesPerSecond":45,"movesPerSecond":55,"linkChangesPerSecond":6,"durationSeconds":3,"seed":1337,"radioRange":14,"mediumBytesPerTick":8192,"sharedSearch":"astar-dense","packetTransportEnabled":true,"spatialReuseEnabled":true,"packetMaxAgeTicks":100,"packetMaxAdvancesPerTick":160,"packetQueueCapacity":128,"adaptivePacketVisits":true,"packetPreRouteBackpressure":true,"dedicatedPacketTicks":true,"packetTickWorkBudgetMs":25,"packetMaxNoRouteRetryDelayTicks":24,"packetRerouteQueueRetryDelayTicks":4}' \
   > "${RUNNER_TEMP:-/tmp}/netdm-suite-start.json"
@@ -214,12 +241,12 @@ assert s["runId"] and s["total"]==3,s
 print("Three-scenario suite accepted:",s["runId"])
 PY
 # Manual starts must not overwrite a stage or its pending report snapshot.
-http_code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$base/api/benchmark/start" \
+http_code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$bench/api/benchmark/start" \
   -H 'Content-Type: application/json' \
   -d '{"nodes":90,"routesPerSecond":10,"durationSeconds":2}')"
 test "$http_code" = "409"
 for i in $(seq 1 65); do
-  curl -fsS "$base/api/benchmark-suite" > "${RUNNER_TEMP:-/tmp}/netdm-suite-state.json"
+  curl -fsS "$bench/api/benchmark-suite" > "${RUNNER_TEMP:-/tmp}/netdm-suite-state.json"
   status="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["status"])' "${RUNNER_TEMP:-/tmp}/netdm-suite-state.json")"
   if [[ "$status" == "complete" ]]; then break; fi
   if [[ "$status" == "failed" || "$status" == "stopped" ]]; then
@@ -230,10 +257,10 @@ for i in $(seq 1 65); do
 done
 run_id="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["runId"])' "${RUNNER_TEMP:-/tmp}/netdm-suite-state.json")"
 for n in 1 2 3; do
-  curl -fsS "$base/api/benchmark-suite/download/$n?runId=$run_id" \
+  curl -fsS "$bench/api/benchmark-suite/download/$n?runId=$run_id" \
     > "${RUNNER_TEMP:-/tmp}/netdm-suite-$n.json"
 done
-curl -fsS "$base/api/benchmark-suite/download-all?runId=$run_id" \
+curl -fsS "$bench/api/benchmark-suite/download-all?runId=$run_id" \
   > "${RUNNER_TEMP:-/tmp}/netdm-three-scenarios.zip"
 python3 - <<'PY'
 import json,os,zipfile
@@ -335,14 +362,14 @@ PY
 # from the legacy whole-path airtime reservation.
 grep -q 'A\* · Original allocations (control)' "${RUNNER_TEMP:-/tmp}/netdm-index.html"
 grep -q 'HOPWISE · One hop per simulation tick' "${RUNNER_TEMP:-/tmp}/netdm-index.html"
-curl -fsS -X POST "$base/api/benchmark/start" \
+curl -fsS -X POST "$bench/api/benchmark/start" \
   -H 'Content-Type: application/json' \
   -d '{"nodes":121,"routesPerSecond":75,"movesPerSecond":0,"linkChangesPerSecond":0,"durationSeconds":7,"seed":1337,"wirelessEnabled":true,"radioModel":"shared","radioRange":14,"mediumBytesPerTick":512,"sharedSearch":"astar","packetTransportEnabled":true,"dedicatedPacketTicks":true,"packetTickWorkBudgetMs":25,"packetQueueCapacity":256,"packetMaxAdvancesPerTick":256,"adaptivePacketVisits":true,"packetPreRouteBackpressure":true}' \
   > "${RUNNER_TEMP:-/tmp}/netdm-packet-start.json"
 sleep 5
-curl -fsS "$base/api/metrics" > "${RUNNER_TEMP:-/tmp}/netdm-packet-metrics.json"
-curl -fsS "$base/api/history" > "${RUNNER_TEMP:-/tmp}/netdm-packet-history.json"
-curl -fsS "$base/api/packets" > "${RUNNER_TEMP:-/tmp}/netdm-packet-stats.json"
+curl -fsS "$bench/api/metrics" > "${RUNNER_TEMP:-/tmp}/netdm-packet-metrics.json"
+curl -fsS "$bench/api/history" > "${RUNNER_TEMP:-/tmp}/netdm-packet-history.json"
+curl -fsS "$bench/api/packets" > "${RUNNER_TEMP:-/tmp}/netdm-packet-stats.json"
 python3 - <<'PY'
 import json,os
 root=os.environ.get("RUNNER_TEMP","/tmp")
@@ -435,7 +462,7 @@ assert m["runtime"]["totalRouteAllocatedBytes"]>=0,m
 assert m["runtime"]["gcTotalPauseMilliseconds"]>=0,m
 print("A* radio + packet forwarding + GC diagnostics HTTP integration: PASS")
 PY
-curl -fsS -X POST "$base/api/benchmark/stop" >/dev/null
+curl -fsS -X POST "$bench/api/benchmark/stop" >/dev/null
 
 # Dedicated tick mode is the default for new hopwise experiments. The old
 # shared-queue mode remains available for A/B comparison; do not conflate
@@ -460,11 +487,11 @@ grep -q 'K · SS13 mixed load' "${RUNNER_TEMP:-/tmp}/netdm-index.html"
 
 # One low-rate mixed gameplay simulation: player commands and background jobs
 # must share transport yet appear in separate per-class telemetry.
-curl -fsS -X POST "$base/api/benchmark/start" -H 'Content-Type: application/json' \
+curl -fsS -X POST "$bench/api/benchmark/start" -H 'Content-Type: application/json' \
   -d '{"nodes":121,"routesPerSecond":70,"movesPerSecond":20,"linkChangesPerSecond":2,"durationSeconds":4,"seed":1337,"wirelessEnabled":true,"radioModel":"shared","sharedSearch":"astar-dense","packetTransportEnabled":true,"spatialReuseEnabled":true,"dedicatedPacketTicks":true,"packetQueueCapacity":128,"packetMaxAdvancesPerTick":128,"packetPreRouteBackpressure":true,"eventDrivenPacketWaiting":true,"eventDrivenRerouteCapacity":true,"prioritizeInteractiveTraffic":true,"interactiveReservedSlots":12,"trafficProfile":"ss13-mixed","interactiveTrafficPercent":30,"burstPeriodSeconds":10,"burstDurationSeconds":2,"burstMultiplier":2}' >/dev/null
 sleep 3
-curl -fsS "$base/api/metrics" > "${RUNNER_TEMP:-/tmp}/netdm-gameplay-metrics.json"
-curl -fsS "$base/api/history" > "${RUNNER_TEMP:-/tmp}/netdm-gameplay-history.json"
+curl -fsS "$bench/api/metrics" > "${RUNNER_TEMP:-/tmp}/netdm-gameplay-metrics.json"
+curl -fsS "$bench/api/history" > "${RUNNER_TEMP:-/tmp}/netdm-gameplay-history.json"
 python3 - <<'PY'
 import json,os
 root=os.environ.get("RUNNER_TEMP","/tmp")
@@ -489,4 +516,4 @@ assert h and all("interactiveDeliveryP95Ticks" in row for row in h),h
 assert all(row["interactivePacketsQueued"]>=0 for row in h),h
 print("Mixed SS13 traffic / weighted priority / per-class telemetry: PASS")
 PY
-curl -fsS -X POST "$base/api/benchmark/stop" >/dev/null
+curl -fsS -X POST "$bench/api/benchmark/stop" >/dev/null
