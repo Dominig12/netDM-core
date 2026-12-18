@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Short J/K/L/M/N suites through Host API; correctness, not a performance gate."""
+"""Short J/K/L/M/N suites through the benchmark host API; correctness, not a performance gate.
+
+The benchmark suite belongs to NetDM.BenchmarkHost after ADR-0008: the game host no
+longer serves /api/benchmark-suite*. Pass --url for a non-default port.
+"""
 import argparse
 import json
 import os
@@ -142,7 +146,7 @@ def collect(base, options, mode, out):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--url", default="http://127.0.0.1:5087")
+    parser.add_argument("--url", default="http://127.0.0.1:5080")
     parser.add_argument("--out", default="benchmarks/results/gameplay-ci")
     parser.add_argument("--seed", type=int, default=1337)
     args = parser.parse_args()

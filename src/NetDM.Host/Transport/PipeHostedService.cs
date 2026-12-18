@@ -1,203 +1,192 @@
+using System.Diagnostics;
 using System.IO.Pipes;
-using System.Text;
-using System.Text.Json;
+using System.Net.Sockets;
 using NetDM.Core;
+using NetDM.Core.Contracts;
 
 namespace NetDM.Host.Transport;
 
 /// <summary>
-/// Bootstrap x86-shim target. All graph mutations and routing happen in the x64 host.
-/// Routing has global admission control, so unbounded client requests cannot create
-/// unbounded routing tasks. One connection never writes concurrently to its stream.
+/// Framed IPC v2 listener. It owns bounded connection admission and session liveness;
+/// all protocol state lives in <see cref="HostV2Connection"/> and the authoritative runtime.
 /// </summary>
-public sealed class PipeHostedService(NetworkRuntime runtime, PriorityWorkScheduler scheduler,
-    ILogger<PipeHostedService> log)
-    : BackgroundService
+public sealed class PipeHostedService(
+    IConfiguration configuration,
+    ILogger<PipeHostedService> log,
+    AuthoritativeNetworkRuntime authority,
+    HostV2IdAllocator v2Ids) : BackgroundService
 {
-    private readonly SemaphoreSlim _connectionSlots = new(16, 16);
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
-    private const int MaxMessageChars = 64 * 1024;
+    private const int MaxConnections = IpcV2Contract.MaxConnections;
+    private const int PipeBufferBytes = IpcV2Contract.PipeBufferBytes;
+
+    private readonly SemaphoreSlim _connectionSlots = new(MaxConnections, MaxConnections);
+    private readonly SemaphoreSlim _ownerGate = new(1, 1);
+    private readonly TimeSpan _heartbeatFreshness = TimeSpan.FromSeconds(
+        Math.Clamp(configuration.GetValue("NetDM:HeartbeatFreshnessSeconds", 30), 1, 600));
+
+    private volatile bool _ipcReady;
+    private long _activeSessions;
+    private long _lastActivityTicks;
+
+    public bool IpcReady => _ipcReady;
+
+    public sealed record NetworkReadiness(
+        bool Ready,
+        bool IpcReady,
+        bool WorkersReady,
+        bool HeartbeatFresh,
+        string Phase,
+        long ActiveSessions,
+        double LastActivityAgeMilliseconds);
+
+    public NetworkReadiness NetworkStatus()
+    {
+        var active = Interlocked.Read(ref _activeSessions);
+        var last = Interlocked.Read(ref _lastActivityTicks);
+        var age = active > 0 && last != 0 ? Stopwatch.GetElapsedTime(last) : TimeSpan.MaxValue;
+        var ipc = _ipcReady;
+        var workers = authority.IsRunning;
+        var heartbeat = active > 0 && age <= _heartbeatFreshness;
+        return new NetworkReadiness(
+            Ready: ipc && workers && active > 0 && heartbeat,
+            IpcReady: ipc,
+            WorkersReady: workers,
+            HeartbeatFresh: heartbeat,
+            Phase: active > 0 ? (heartbeat ? "active" : "stale") : "disconnected",
+            ActiveSessions: active,
+            LastActivityAgeMilliseconds: heartbeat ? age.TotalMilliseconds : -1);
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        while (!stoppingToken.IsCancellationRequested)
+        var pipeName = Environment.GetEnvironmentVariable("NETDM_PIPE_NAME") ?? "netdm-core";
+        if (pipeName.Length is < 1 or > 80 || pipeName.Any(c =>
+            !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_')))
+            throw new InvalidOperationException("Invalid NETDM_PIPE_NAME.");
+
+        using var unix = !OperatingSystem.IsWindows() ? ListenUnix() : null;
+        var listener = unix?.Listener;
+        _ipcReady = listener is not null;
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var clients = new List<Task>(MaxConnections);
+        try
         {
-            await _connectionSlots.WaitAsync(stoppingToken);
-            var pipe = new NamedPipeServerStream(
-                "netdm-core", PipeDirection.InOut, 16,
-                PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
-            try { await pipe.WaitForConnectionAsync(stoppingToken); }
-            catch
+            while (!lifetime.IsCancellationRequested)
             {
-                await pipe.DisposeAsync();
-                _connectionSlots.Release();
-                throw;
-            }
-            _ = Task.Run(async () =>
-            {
-                try { await ServeAsync(pipe, stoppingToken); }
-                catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+                await _connectionSlots.WaitAsync(lifetime.Token).ConfigureAwait(false);
+                try
                 {
-                    log.LogWarning(ex, "Pipe client disconnected");
+                    Stream stream = listener is not null
+                        ? new NetworkStream(await listener.AcceptAsync(lifetime.Token).ConfigureAwait(false),
+                            ownsSocket: true)
+                        : await AcceptPipeAsync(pipeName, lifetime.Token).ConfigureAwait(false);
+                    clients.RemoveAll(task => task.IsCompleted);
+                    clients.Add(RunClientAsync(stream, lifetime.Token));
                 }
-                finally
+                catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
                 {
-                    await pipe.DisposeAsync();
                     _connectionSlots.Release();
+                    break;
                 }
-            }, CancellationToken.None);
+                catch
+                {
+                    _connectionSlots.Release();
+                    throw;
+                }
+            }
+        }
+        finally
+        {
+            _ipcReady = false;
+            lifetime.Cancel();
+            await Task.WhenAll(clients).ConfigureAwait(false);
         }
     }
 
-    private async Task ServeAsync(Stream stream, CancellationToken token)
+    private static UnixSocketListener ListenUnix()
     {
-        using var reader = new StreamReader(stream, Encoding.UTF8, false, 4096, leaveOpen: true);
-        await using var writer = new StreamWriter(stream, new UTF8Encoding(false), 4096, leaveOpen: true)
-            { AutoFlush = true };
-        using var writeGate = new SemaphoreSlim(1, 1);
-        using var disconnect = CancellationTokenSource.CreateLinkedTokenSource(token);
-        var tasks = new List<Task>(64);
+        if (!OperatingSystem.IsLinux())
+            throw new PlatformNotSupportedException("Framed IPC supports Windows and Linux.");
+        var path = Environment.GetEnvironmentVariable("NETDM_SOCKET_PATH") ?? "/run/netdm/core.sock";
+        if (!Path.IsPathFullyQualified(path))
+            throw new InvalidOperationException("NETDM_SOCKET_PATH must be absolute.");
+        var directory = Path.GetDirectoryName(path)!;
+        const UnixFileMode other =
+            UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+        if ((File.GetUnixFileMode(directory) & other) != 0)
+            throw new InvalidOperationException("IPC socket directory must be private to its owner/group.");
+        return UnixSocketListener.Open(path, MaxConnections);
+    }
 
-        async Task SendAsync(PipeResponse result)
+    private async Task<Stream> AcceptPipeAsync(string name, CancellationToken cancellationToken)
+    {
+        var options = PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly;
+        var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, MaxConnections,
+            PipeTransmissionMode.Byte, options, PipeBufferBytes, PipeBufferBytes);
+        try
         {
-            var json = JsonSerializer.Serialize(result, JsonOptions);
-            await writeGate.WaitAsync(token);
-            try { await writer.WriteLineAsync(json); }
-            finally { writeGate.Release(); }
+            _ipcReady = true;
+            await pipe.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
+            return pipe;
+        }
+        catch
+        {
+            await pipe.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private async Task RunClientAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        var sessionCounted = false;
+        void Touch() => Interlocked.Exchange(ref _lastActivityTicks, Stopwatch.GetTimestamp());
+        void OnSessionOpened()
+        {
+            if (sessionCounted)
+                return;
+            sessionCounted = true;
+            Interlocked.Increment(ref _activeSessions);
+            Touch();
         }
 
-        while (!token.IsCancellationRequested && await reader.ReadLineAsync(token) is { } line)
+        try
         {
-            if (line.Length > MaxMessageChars)
+            await using (stream)
             {
-                await SendAsync(new PipeResponse(null, false, "Request exceeds 64 KiB."));
-                continue;
-            }
-
-            PipeRequest? request;
-            try { request = JsonSerializer.Deserialize<PipeRequest>(line, JsonOptions); }
-            catch (JsonException ex)
-            {
-                await SendAsync(new PipeResponse(null, false, $"Invalid JSON: {ex.Message}"));
-                continue;
-            }
-            if (request is null || string.IsNullOrWhiteSpace(request.Op))
-            {
-                await SendAsync(new PipeResponse(request?.Id, false, "Missing operation."));
-                continue;
-            }
-
-            if (request.Op == "route")
-            {
-                // No per-request routing Task.Run: the process-wide scheduler owns
-                // CPU admission and worker concurrency for both players and benchmarks.
-                tasks.RemoveAll(t => t.IsCompleted);
-                if (tasks.Count >= 64 ||
-                    !scheduler.TrySchedule(
-                        ct => runtime.Route(new NodeId(request.A), new NodeId(request.B),
-                            cancellationToken: ct),
-                        WorkPriority.Interactive, disconnect.Token,
-                        out Task<RouteResult>? scheduled))
+                var wire = new IpcFrames(stream);
+                byte[]? firstBody;
+                using (var helloDeadline =
+                    CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                 {
-                    await SendAsync(new PipeResponse(request.Id, false, "busy"));
-                    continue;
+                    helloDeadline.CancelAfter(TimeSpan.FromSeconds(5));
+                    try
+                    {
+                        firstBody = await wire.ReadAsync(helloDeadline.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
                 }
-
-                tasks.Add(SendRouteAsync(scheduled!, request.Id));
-                continue;
-            }
-
-            try
-            {
-                var result = request.Op switch
-                {
-                    "stats" => Stats(request),
-                    "batch" => ApplyBatch(request),
-                    "add_node" or "remove_node" or "connect" or "disconnect" or "move_node" =>
-                        ApplyChanges(request.Id, [ToChange(request)]),
-                    _ => new PipeResponse(request.Id, false, "Unknown operation.")
-                };
-                await SendAsync(result);
-            }
-            catch (Exception ex) when (ex is ArgumentException or OverflowException)
-            {
-                await SendAsync(new PipeResponse(request.Id, false, ex.Message));
+                if (firstBody is null)
+                    return;
+                await new HostV2Connection(authority, _ownerGate, log, v2Ids,
+                    OnSessionOpened, Touch).ServeAsync(wire, firstBody, cancellationToken)
+                    .ConfigureAwait(false);
             }
         }
-
-        disconnect.Cancel(); // Disconnect must cancel work still in the global queue.
-        try { await Task.WhenAll(tasks); }
         catch (OperationCanceledException) { }
-        catch (IOException) { }
-
-        async Task SendRouteAsync(Task<RouteResult> scheduled, string? id)
+        catch (IOException) when (cancellationToken.IsCancellationRequested) { }
+        catch (Exception ex)
         {
-            try
-            {
-                var route = await scheduled;
-                if (!disconnect.IsCancellationRequested)
-                    await SendAsync(new PipeResponse(
-                        id, true, Version: route.Version, Found: route.Found,
-                        Cost: route.Cost, Path: route.Path.Select(n => n.Value).ToArray()));
-            }
-            catch (OperationCanceledException) { }
-            catch (Exception ex) when (ex is not IOException)
-            {
-                if (!disconnect.IsCancellationRequested)
-                {
-                    try { await SendAsync(new PipeResponse(id, false, ex.Message)); }
-                    catch (IOException) { } // Client closed its pipe.
-                }
-            }
+            if (!cancellationToken.IsCancellationRequested)
+                log.LogWarning(ex, "IPC v2 client disconnected");
+        }
+        finally
+        {
+            if (sessionCounted)
+                Interlocked.Decrement(ref _activeSessions);
+            _connectionSlots.Release();
         }
     }
-
-    private PipeResponse Stats(PipeRequest request)
-    {
-        var snapshot = runtime.Topology.Snapshot;
-        return new PipeResponse(request.Id, true, Version: snapshot.Version,
-            ConnectivityVersion: snapshot.ConnectivityVersion, NodeCount: snapshot.Nodes.Count);
-    }
-
-    private PipeResponse ApplyBatch(PipeRequest request)
-    {
-        if (request.Changes is null || request.Changes.Length is < 1 or > 4096)
-            throw new ArgumentException("Batch size must be 1..4096.");
-        return ApplyChanges(request.Id, request.Changes.Select(ToChange).ToArray());
-    }
-
-    private PipeResponse ApplyChanges(string? requestId, IReadOnlyList<TopologyChange> changes)
-    {
-        var applied = runtime.Apply(changes);
-        return new PipeResponse(requestId, true, Version: applied.Version,
-            Applied: applied.Applied, Skipped: applied.Skipped);
-    }
-
-    private static TopologyChange ToChange(PipeRequest command)
-    {
-        var operation = command.Op switch
-        {
-            "add_node" => TopologyOperation.AddNode,
-            "remove_node" => TopologyOperation.RemoveNode,
-            "connect" => TopologyOperation.Connect,
-            "disconnect" => TopologyOperation.Disconnect,
-            "move_node" => TopologyOperation.MoveNode,
-            _ => throw new ArgumentException("Unknown topology operation.")
-        };
-        return new TopologyChange(operation, new NodeId(command.A),
-            new NodeId(command.B), command.Cost,
-            command.X.HasValue && command.Y.HasValue
-                ? new NodePosition(command.X.Value, command.Y.Value, command.Z)
-                : null);
-    }
-
-    private sealed record PipeRequest(
-        string? Id, string Op, ulong A = 0, ulong B = 0, uint Cost = 1,
-        int? X = null, int? Y = null, int Z = 0, PipeRequest[]? Changes = null);
-
-    private sealed record PipeResponse(
-        string? Id, bool Ok, string? Error = null, long? Version = null,
-        long? ConnectivityVersion = null, int? NodeCount = null,
-        int? Applied = null, int? Skipped = null,
-        bool? Found = null, ulong? Cost = null, ulong[]? Path = null);
 }
