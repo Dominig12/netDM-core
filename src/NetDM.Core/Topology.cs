@@ -3,18 +3,13 @@ using System.Threading;
 
 namespace NetDM.Core;
 
-public readonly record struct NodeId(ulong Value)
-{
-    public override string ToString() => Value.ToString();
-}
-
 public readonly record struct Edge(NodeId To, uint Cost);
 public readonly record struct NodePosition(int X, int Y, int Z = 0);
 public readonly record struct GridCell(int X, int Y, int Z);
 
 public sealed record Node(NodeId Id, ImmutableDictionary<NodeId, Edge> Links, NodePosition? Position)
 {
-    // Legacy graphs model transit at every node. Gameplay snapshots supply explicit roles.
+    // Compatibility graphs model transit at every node; callers may override the role.
     public bool CanForward { get; init; } = true;
 
     public static Node Create(NodeId id, NodePosition? position = null) =>

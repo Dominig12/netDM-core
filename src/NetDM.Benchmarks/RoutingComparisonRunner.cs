@@ -48,7 +48,7 @@ public sealed record ComparisonState(
 
 /// <summary>
 /// Self-contained, single-worker, cold-cache comparison of identical requests
-/// on one immutable graph. Does not mutate the live BlueMoon simulation.
+/// on one immutable graph. Does not mutate the live Host network state.
 /// </summary>
 public sealed class RoutingComparisonRunner(ILogger<RoutingComparisonRunner> log)
 {

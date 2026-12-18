@@ -13,7 +13,6 @@
 #include <utility>
 
 namespace {
-constexpr size_t kMaxLegacyBody = 60 * 1024;
 constexpr size_t kMaxFrameBody = 1024 * 1024;
 constexpr size_t kOutbound = 256;
 constexpr size_t kInbound = 1024;
@@ -92,8 +91,6 @@ void idle(std::chrono::milliseconds duration) {
 #endif
     std::this_thread::sleep_for(duration);
 }
-bool g_framed = false; // Set under g_mutex before starting the worker.
-
 char* answer(std::string_view value) {
     // BYOND copies the returned char* before leaving call_ext.
 #ifdef _WIN32
@@ -126,15 +123,9 @@ bool pushEvent(std::string event) {
         g_inboundBytes + size > g_inboundByteLimit;
     if (overFrames || overBytes) {
         g_lost.fetch_add(1, std::memory_order_relaxed);
-        // Framed mode treats a bounded overflow as an observable gap; the caller
-        // disconnects and resynchronizes instead of growing the queue.
-        if (g_framed) return false;
-        while (!g_inbound.empty() &&
-               (g_inbound.size() >= kInbound || g_inboundBytes + size > g_inboundByteLimit)) {
-            g_inboundBytes -= g_inbound.front().size();
-            g_inbound.pop_front();
-        }
-        if (size > g_inboundByteLimit) return false;
+        // Treat a bounded overflow as an observable gap; the caller disconnects
+        // and resynchronizes instead of growing the queue.
+        return false;
     }
     g_inbound.push_back(std::move(event));
     g_inboundBytes += size;
@@ -151,19 +142,13 @@ void disconnected() {
         // the command before disconnecting. Let DM resync, never duplicate.
         g_outbound.clear();
         g_outboundBytes = 0;
-        if (g_framed) {
-            g_inbound.clear();
-            g_inboundBytes = 0;
-        }
+        g_inbound.clear();
+        g_inboundBytes = 0;
     }
     pushEvent(R"({"bridge":"disconnected","ok":false,"error":"connection_lost_resynchronize"})");
 }
 
 std::string encode(std::string body) {
-    if (!g_framed) {
-        body.push_back('\n');
-        return body;
-    }
     const auto length = body.size();
     const char header[] = {
         static_cast<char>(length >> 24), static_cast<char>(length >> 16),
@@ -174,24 +159,15 @@ std::string encode(std::string body) {
 }
 
 bool receive(std::string& input) {
-    while (!input.empty()) {
-        size_t offset = 0, length = 0, consumed = 0;
-        if (g_framed) {
-            if (input.size() < 4) return true;
-            for (size_t i = 0; i < 4; ++i)
-                length = (length << 8) | static_cast<unsigned char>(input[i]);
-            if (length == 0 || length > kMaxFrameBody) return false;
-            offset = 4;
-            consumed = offset + length;
-            if (input.size() < consumed) return true;
-        } else {
-            length = input.find('\n');
-            if (length == std::string::npos) return input.size() <= kMaxLegacyBody + 1;
-            consumed = length + 1;
-            if (length > 0 && input[length - 1] == '\r') --length;
-            if (length > kMaxLegacyBody) return false;
-        }
-        if (input.find('\0', offset) < offset + length ||
+    while (input.size() >= 4) {
+        size_t length = 0;
+        for (size_t i = 0; i < 4; ++i)
+            length = (length << 8) | static_cast<unsigned char>(input[i]);
+        if (length == 0 || length > kMaxFrameBody) return false;
+        constexpr size_t offset = 4;
+        const size_t consumed = offset + length;
+        if (input.size() < consumed) return true;
+        if (input.find('\0', offset) < consumed ||
             !pushEvent(input.substr(offset, length))) return false;
         g_frames_in.fetch_add(1, std::memory_order_relaxed);
         input.erase(0, consumed);
@@ -268,13 +244,6 @@ bool start() {
     std::lock_guard<std::mutex> lifecycle(g_lifecycleMutex);
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_started.load(std::memory_order_acquire)) return true;
-    const char* configured = std::getenv("NETDM_IPC_MODE");
-    const std::string_view mode = configured ? configured : "v1";
-    if (mode != "v1" && mode != "legacy") return false;
-    g_framed = mode == "v1";
-#ifndef _WIN32
-    if (!g_framed) return false;
-#endif
     g_reconnect.store(false);
     // A fresh start begins with empty queues. NETDM_QUEUE_BYTES is a measurement
     // and test override; out-of-range values keep the compiled default.
@@ -340,8 +309,8 @@ NETDM_EXPORT netdm_send(
     if (count != 1 || !args || !args[0]) return answer("0");
     if (!g_started.load(std::memory_order_acquire) && !start()) return answer("0");
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_stop.load() || g_outbound.size() >= kOutbound || (g_framed && !g_online.load())) return answer("0");
-    const size_t max = g_framed ? kMaxFrameBody : kMaxLegacyBody;
+    if (g_stop.load() || g_outbound.size() >= kOutbound || !g_online.load()) return answer("0");
+    constexpr size_t max = kMaxFrameBody;
     size_t length = 0;
     while (length <= max && args[0][length]) ++length;
     if (length == 0 || length > max) return answer("0");
@@ -349,7 +318,6 @@ NETDM_EXPORT netdm_send(
     // released when the worker pops the frame.
     if (g_outboundBytes + length > g_outboundByteLimit) return answer("0");
     const std::string_view value(args[0], length);
-    if (!g_framed && value.find_first_of("\r\n") != std::string_view::npos) return answer("0");
     g_outbound.emplace_back(value);
     g_outboundBytes += length;
     if (g_outboundBytes > g_peakOutboundBytes) g_peakOutboundBytes = g_outboundBytes;
@@ -411,7 +379,7 @@ NETDM_EXPORT netdm_status(
 
 NETDM_EXPORT netdm_reconnect(unsigned int, char*[]) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_framed || !g_online.load()) return answer("0");
+    if (!g_online.load()) return answer("0");
     g_online.store(false, std::memory_order_release);
     g_reconnect.store(true);
     g_inbound.clear();

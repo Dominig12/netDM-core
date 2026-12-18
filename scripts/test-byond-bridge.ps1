@@ -1,6 +1,6 @@
 param(
     [string] $BuildPath = "native/byond/build",
-    [string] $HostProject = "src/NetDM.Host/NetDM.Host.csproj",
+    [string] $HostDll = "src/NetDM.Host/bin/Release/net10.0/NetDM.Host.dll",
     # An already built directory with netdm_byond.dll and netdm_bridge_test.exe,
     # for example the output of native/byond/build.ps1 -Destination <dir>.
     [string] $BridgeBuild,
@@ -52,8 +52,8 @@ else {
 Assert-BridgeBin $bin
 
 $hostLog = Join-Path ([IO.Path]::GetTempPath()) "netdm-byond-host.log"
-$runner = Start-Process dotnet -ArgumentList @("run","--project",$HostProject,
-    "-c","Release","--no-build") -PassThru -RedirectStandardOutput $hostLog
+$hostPath = (Resolve-Path -LiteralPath $HostDll).Path
+$runner = Start-Process dotnet -ArgumentList @($hostPath) -PassThru -RedirectStandardOutput $hostLog
 try {
     $ready = $false
     for ($n = 0; $n -lt 100; $n++) {

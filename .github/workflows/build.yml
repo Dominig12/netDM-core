@@ -14,23 +14,21 @@ jobs:
         run: |
           dotnet build src/NetDM.Host/NetDM.Host.csproj --configuration Release
           dotnet build src/NetDM.BenchmarkHost/NetDM.BenchmarkHost.csproj --configuration Release
-      - name: Core concurrency and consistency tests
+      - name: Neutral core and authority smoke tests
         run: dotnet run --project tests/NetDM.SmokeTests --configuration Release
-      - name: NETRUN domain tests
-        run: dotnet run --project tests/NetRun.Tests --configuration Release
-      - name: Generated IPC contract is current
+      - name: Generated IPC v2 contract is current
         shell: pwsh
-        run: pwsh -File scripts/gen-ipc-contract.ps1 -Check
-      - name: IPC contract truth check
+        run: pwsh -File scripts/gen-ipc-v2-contract.ps1 -Check
+      - name: IPC v2 contract truth check
         shell: pwsh
-        run: ./scripts/check-ipc-contract.ps1
-      - name: DM shared dispatcher has no game coupling
+        run: pwsh -File scripts/check-ipc-v2-contract.ps1
+      - name: Architecture guardrails
         shell: pwsh
-        run: ./scripts/gen-dm-shared.ps1 -Check
-      - name: Framed IPC and session isolation over Unix socket
+        run: pwsh -File scripts/check-architecture.ps1
+      - name: IPC v2 over Unix socket
         shell: pwsh
-        run: ./tests/host-ipc.ps1
-      - name: Game and benchmark HTTP integration
+        run: pwsh -File tests/host-ipc.ps1
+      - name: Benchmark host HTTP integration
         run: bash tests/host-integration.sh
       - name: Profile script smoke test (Linux)
         run: pwsh -File scripts/run-profiles.ps1 -Sizes '160' -Seeds '7331' -Routes 20 -ViewportQueries 20 -MoveBatches 4 -LaunchHost
@@ -53,43 +51,42 @@ jobs:
         run: |
           dotnet build src/NetDM.Host/NetDM.Host.csproj --configuration Release
           dotnet build src/NetDM.BenchmarkHost/NetDM.BenchmarkHost.csproj --configuration Release
-      - name: Core correctness on Windows
+      - name: Core smoke tests on Windows
         run: dotnet run --project tests/NetDM.SmokeTests --configuration Release
-      - name: NETRUN domain correctness
-        run: dotnet run --project tests/NetRun.Tests --configuration Release
-      - name: Generated IPC contract is current
+      - name: Generated IPC v2 contract is current
         shell: pwsh
-        run: pwsh -File scripts/gen-ipc-contract.ps1 -Check
-      - name: IPC contract truth check
+        run: pwsh -File scripts/gen-ipc-v2-contract.ps1 -Check
+      - name: IPC v2 contract truth check
         shell: pwsh
-        run: ./scripts/check-ipc-contract.ps1
-      - name: DM shared dispatcher has no game coupling
+        run: pwsh -File scripts/check-ipc-v2-contract.ps1
+      - name: Architecture guardrails
         shell: pwsh
-        run: ./scripts/gen-dm-shared.ps1 -Check
-      - name: Framed IPC and session isolation over named pipe
+        run: pwsh -File scripts/check-architecture.ps1
+      - name: IPC v2 over named pipe
         shell: pwsh
-        run: ./tests/host-ipc.ps1
+        run: pwsh -File tests/host-ipc.ps1
       - name: Win32 BYOND ABI bridge -> x64 Host integration
         shell: pwsh
-        run: ./scripts/test-byond-bridge.ps1
-      - name: Publish ready-to-install BYOND Win32 bridge
+        run: pwsh -File scripts/test-byond-bridge.ps1 -HostDll src/NetDM.Host/bin/Release/net10.0/NetDM.Host.dll
+      - name: Publish BYOND Win32 bridge
         uses: actions/upload-artifact@v4
         with:
           name: netdm-byond-win32
           path: |
             native/byond/build/Release/netdm_byond.dll
+            dm/netdm_ipc_v2_version.g.dm
             dm/netdm_bridge.dm
-            dm/netdm_bridge_ops.g.dm
+            dm/ssnetdm.dm
             docs/byond-bridge.md
           if-no-files-found: error
           retention-days: 14
       - name: Profile script smoke test (Windows)
         shell: pwsh
-        run: ./scripts/run-profiles.ps1 -Sizes '160' -Seeds '7331' -Routes 20 -ViewportQueries 20 -MoveBatches 4 -LaunchHost
+        run: pwsh -File scripts/run-profiles.ps1 -Sizes '160' -Seeds '7331' -Routes 20 -ViewportQueries 20 -MoveBatches 4 -LaunchHost
       - name: External monitor smoke test (Windows)
         shell: pwsh
         run: |
-          ./scripts/capture-stalls.ps1 -DurationSeconds 2 -Label ci-windows -HostProcessId $PID -BaseUrl http://127.0.0.1:1 -SkipTrace
+          pwsh -File scripts/capture-stalls.ps1 -DurationSeconds 2 -Label ci-windows -HostProcessId $PID -BaseUrl http://127.0.0.1:1 -SkipTrace
           $m = Get-ChildItem benchmarks/results/netdm-ci-windows-*-manifest.json | Select-Object -Last 1
           $manifest = Get-Content -Raw $m.FullName | ConvertFrom-Json
           $rows = @(Import-Csv $manifest.externalCsv)

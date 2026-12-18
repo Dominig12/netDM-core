@@ -25,7 +25,8 @@ if i686-w64-mingw32-objdump -p /tmp/bridge/netdm_byond.dll | grep -Ei 'DLL Name:
   exit 1
 fi
 i686-w64-mingw32-g++-posix --version | head -n 1 >&2
-cp /tmp/bridge/netdm_byond.dll /tmp/bridge/netdm_bridge_test.exe /out/
+cp /tmp/bridge/netdm_byond.dll /tmp/bridge/netdm_bridge_test.exe \
+   /tmp/bridge/netdm_limits_test.exe /tmp/bridge/netdm_queues_test.exe /out/
 '@
 docker run --rm --network bridge `
     --mount "type=bind,source=$native,target=/src,readonly" `

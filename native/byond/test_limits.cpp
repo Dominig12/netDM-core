@@ -8,7 +8,6 @@
 //     returned as a normal answer;
 //   * framed DM->host body above the 16-bit boundary carries the full 4-byte
 //     length header and round-trips;
-//   * legacy mode keeps its own 60 KiB line limit for both directions;
 //   * netdm_send refuses a body above the framed limit;
 //   * init/shutdown can be repeated and the DLL survives LoadLibrary/FreeLibrary.
 //
@@ -33,7 +32,6 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using ByondFn = char* (__cdecl*)(unsigned int, char**);
 
-constexpr size_t kMaxLegacyBody = 60 * 1024;
 constexpr size_t kMaxFrameBody = 1024 * 1024;
 
 void check(bool condition, const std::string& message) {
@@ -93,8 +91,7 @@ struct Api {
     }
 };
 
-// Minimal byte-mode named-pipe server that speaks the same framed/legacy wire
-// shape as NetDM.Host for the few messages these tests need.
+// Minimal byte-mode named-pipe server that speaks the framed wire shape of NetDM.Host.
 class PipeServer {
 public:
     explicit PipeServer(const std::string& name) : name_(name) {
@@ -155,12 +152,6 @@ public:
         writeAll(body.data(), body.size());
     }
 
-    void writeLegacy(const std::string& body) {
-        std::string line = body;
-        line.push_back('\n');
-        writeAll(line.data(), line.size());
-    }
-
     // Reads exactly `size` bytes; returns false on timeout or broken pipe.
     bool readExact(char* out, size_t size, int timeoutMs = 15000) {
         size_t received = 0;
@@ -197,19 +188,6 @@ public:
         return body;
     }
 
-    // Reads one legacy line (used to inspect frames produced by netdm_send).
-    std::string readLegacy(int timeoutMs = 20000) {
-        std::string line;
-        char byte = 0;
-        while (line.size() <= kMaxLegacyBody + 2) {
-            if (!readExact(&byte, 1, timeoutMs))
-                throw std::runtime_error("No legacy line from shim");
-            if (byte == '\n') return line;
-            line.push_back(byte);
-        }
-        throw std::runtime_error("Legacy line from shim exceeds the 60 KiB limit");
-    }
-
     void close() {
         if (pipe_ == INVALID_HANDLE_VALUE) return;
         DisconnectNamedPipe(pipe_);
@@ -233,13 +211,11 @@ std::string patterned(size_t size, const std::string& prefix, const std::string&
     return body;
 }
 
-void setMode(const char* mode, const std::string& pipe) {
+void setPipe(const std::string& pipe) {
     // The DLL reads these through the C runtime, so publish to both the Win32
     // process block and the (MSVCRT) C environment. A variable set only with
     // SetEnvironmentVariable after CRT start is not visible to getenv there.
-    SetEnvironmentVariableA("NETDM_IPC_MODE", mode);
     SetEnvironmentVariableA("NETDM_PIPE_NAME", pipe.c_str());
-    _putenv_s("NETDM_IPC_MODE", mode);
     _putenv_s("NETDM_PIPE_NAME", pipe.c_str());
 }
 
@@ -260,7 +236,7 @@ void drainConnectedEvent(Api& api, int timeoutMs = 5000) {
 
 void framedBoundaries() {
     const std::string pipe = "netdm-limits-framed-" + std::to_string(GetCurrentProcessId());
-    setMode("v1", pipe);
+    setPipe(pipe);
     PipeServer server(pipe);
     Api api("netdm_byond.dll");
     std::cout << "stage framed: init" << std::endl;
@@ -328,7 +304,7 @@ void framedBoundaries() {
 
 void framedSendLength() {
     const std::string pipe = "netdm-limits-send-" + std::to_string(GetCurrentProcessId());
-    setMode("v1", pipe);
+    setPipe(pipe);
     PipeServer server(pipe);
     Api api("netdm_byond.dll");
     std::cout << "stage send: init" << std::endl;
@@ -352,81 +328,6 @@ void framedSendLength() {
     check(api.invoke(api.send, tooLarge) == "0", "netdm_send accepted a body above 1 MiB");
     std::cout << "NETDM_LIMITS_SEND_LIMIT_PASS max=" << kMaxFrameBody << " rejected=" << (kMaxFrameBody + 1) << "\n";
     check(api.invoke(api.shutdown) == "1", "netdm_shutdown failed after send limits");
-}
-
-void legacyBoundaries() {
-    const std::string pipe = "netdm-limits-legacy-" + std::to_string(GetCurrentProcessId());
-    setMode("legacy", pipe);
-    PipeServer server(pipe);
-    Api api("netdm_byond.dll");
-    std::cout << "stage legacy: init" << std::endl;
-    check(api.invoke(api.init) == "1", "netdm_init failed for legacy mode");
-    server.accept();
-    api.waitConnected("legacy boundaries");
-    drainConnectedEvent(api);
-
-    // Exactly 60 KiB host->DM is delivered; one byte above disconnects.
-    const auto atLimit = patterned(kMaxLegacyBody, R"({"pad":")", R"("})", 'e');
-    server.writeLegacy(atLimit);
-    bool delivered = false;
-    const auto deadline = Clock::now() + std::chrono::seconds(15);
-    while (Clock::now() < deadline && !delivered) {
-        auto payload = api.invoke(api.poll);
-        if (payload.empty()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            continue;
-        }
-        check(payload == atLimit, "Legacy 60 KiB line was not delivered verbatim");
-        delivered = true;
-    }
-    check(delivered, "Legacy 60 KiB line was not delivered");
-    std::cout << "NETDM_LIMITS_LEGACY_61440_PASS bytes=" << kMaxLegacyBody << "\n";
-
-    const auto overLimit = patterned(kMaxLegacyBody + 1, "x", "x", 'f');
-    server.writeLegacy(overLimit);
-    bool sawDisconnect = false;
-    bool sawOversize = false;
-    const auto cutoff = Clock::now() + std::chrono::seconds(10);
-    while (Clock::now() < cutoff) {
-        auto payload = api.invoke(api.poll);
-        if (payload.empty()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            continue;
-        }
-        if (payload.size() > kMaxLegacyBody) sawOversize = true;
-        if (payload.find("\"bridge\":\"disconnected\"") != std::string::npos) {
-            sawDisconnect = true;
-            break;
-        }
-    }
-    server.close();
-    const auto afterOversize = api.invoke(api.status);
-    check(!sawOversize, "Oversize legacy line was returned as a normal answer");
-    check(sawDisconnect, "Oversize legacy line was not refused observably");
-    check(afterOversize.find("\"connected\":false") != std::string::npos,
-        "Shim reports connected after an oversize legacy line");
-    std::cout << "NETDM_LIMITS_LEGACY_61441_REFUSED bytes=" << (kMaxLegacyBody + 1) << "\n";
-    check(api.invoke(api.shutdown) == "1", "netdm_shutdown failed after legacy boundaries");
-}
-
-void legacySendLimit() {
-    const std::string pipe = "netdm-limits-legacy-send-" + std::to_string(GetCurrentProcessId());
-    setMode("legacy", pipe);
-    PipeServer server(pipe);
-    Api api("netdm_byond.dll");
-    std::cout << "stage legacy send: init" << std::endl;
-    check(api.invoke(api.init) == "1", "netdm_init failed for legacy send");
-    server.accept();
-    api.waitConnected("legacy send");
-    drainConnectedEvent(api);
-
-    const auto atLimit = patterned(kMaxLegacyBody, R"({"id":"legacy","op":"game_stats","pad":")", R"("})", 'g');
-    check(api.invoke(api.send, atLimit) == "1", "netdm_send refused a 60 KiB legacy line");
-    check(server.readLegacy() == atLimit, "Legacy line changed on the wire");
-    const auto overLimit = patterned(kMaxLegacyBody + 1, "x", "x", 'h');
-    check(api.invoke(api.send, overLimit) == "0", "netdm_send accepted a legacy line above 60 KiB");
-    std::cout << "NETDM_LIMITS_LEGACY_SEND_PASS max=" << kMaxLegacyBody << "\n";
-    check(api.invoke(api.shutdown) == "1", "netdm_shutdown failed after legacy send limits");
 }
 
 DWORD processHandles() {
@@ -495,7 +396,7 @@ void callerIsolation(Api& api) {
 
 void lifecycle() {
     const std::string pipe = "netdm-limits-life-" + std::to_string(GetCurrentProcessId());
-    setMode("v1", pipe);
+    setPipe(pipe);
     const auto idleDelta = idleLoadHandleDelta();
     // A single one-time runtime allocation per process is tolerated on top of the
     // measured empty-load delta; repeated growth across loads is a leak and fails.
@@ -576,8 +477,6 @@ int main() {
     try {
         framedBoundaries();
         framedSendLength();
-        legacyBoundaries();
-        legacySendLimit();
         lifecycle();
         std::cout << "NETDM_LIMITS_PASS\n";
         return 0;

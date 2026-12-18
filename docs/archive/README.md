@@ -12,6 +12,7 @@
 | [integration-design.ru.md](integration-design.ru.md) | Диздок интеграции netDM × BlueMoon (9.11.2026, «реализация не выполнялась») |
 | [readiness-summary.ru.md](readiness-summary.ru.md) | Сводка готовности пяти пунктов цели (17.11.2026) |
 | [research-writers.ru.md](research-writers.ru.md) | Инвентарь писателей очков R&D до перехода на единый ledger |
+| [architecture-ipc12-2026-12.md](architecture-ipc12-2026-12.md) | Архивная схема переходного IPC 1.2 перед удалением legacy |
 
 Правило: ссылаться на эти файлы можно только как на исторический контекст; обязательства и
 контракты берутся из `docs/netrun/` и из кода. Ссылки внутри архива относительные и продолжают

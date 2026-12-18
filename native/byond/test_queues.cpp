@@ -33,7 +33,6 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using ByondFn = char* (__cdecl*)(unsigned int, char**);
 
-constexpr size_t kMaxLegacyBody = 60 * 1024;
 constexpr size_t kMaxFrameBody = 1024 * 1024;
 void check(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
@@ -92,8 +91,7 @@ struct Api {
     }
 };
 
-// Minimal byte-mode named-pipe server that speaks the same framed/legacy wire
-// shape as NetDM.Host for the few messages these tests need.
+// Minimal byte-mode named-pipe server that speaks the framed wire shape of NetDM.Host.
 class PipeServer {
 public:
     explicit PipeServer(const std::string& name) : name_(name) {
@@ -154,12 +152,6 @@ public:
         writeAll(body.data(), body.size());
     }
 
-    void writeLegacy(const std::string& body) {
-        std::string line = body;
-        line.push_back('\n');
-        writeAll(line.data(), line.size());
-    }
-
     // Reads exactly `size` bytes; returns false on timeout or broken pipe.
     bool readExact(char* out, size_t size, int timeoutMs = 15000) {
         size_t received = 0;
@@ -196,19 +188,6 @@ public:
         return body;
     }
 
-    // Reads one legacy line (used to inspect frames produced by netdm_send).
-    std::string readLegacy(int timeoutMs = 20000) {
-        std::string line;
-        char byte = 0;
-        while (line.size() <= kMaxLegacyBody + 2) {
-            if (!readExact(&byte, 1, timeoutMs))
-                throw std::runtime_error("No legacy line from shim");
-            if (byte == '\n') return line;
-            line.push_back(byte);
-        }
-        throw std::runtime_error("Legacy line from shim exceeds the 60 KiB limit");
-    }
-
     void close() {
         if (pipe_ == INVALID_HANDLE_VALUE) return;
         DisconnectNamedPipe(pipe_);
@@ -232,13 +211,11 @@ std::string patterned(size_t size, const std::string& prefix, const std::string&
     return body;
 }
 
-void setMode(const char* mode, const std::string& pipe) {
+void setPipe(const std::string& pipe) {
     // The DLL reads these through the C runtime, so publish to both the Win32
     // process block and the (MSVCRT) C environment. A variable set only with
     // SetEnvironmentVariable after CRT start is not visible to getenv there.
-    SetEnvironmentVariableA("NETDM_IPC_MODE", mode);
     SetEnvironmentVariableA("NETDM_PIPE_NAME", pipe.c_str());
-    _putenv_s("NETDM_IPC_MODE", mode);
     _putenv_s("NETDM_PIPE_NAME", pipe.c_str());
 }
 
@@ -298,7 +275,7 @@ void byteBudgets() {
         // before the first poll, with the peer thread joined before destruction.
         {
             const std::string pipe = "netdm-queues-in-" + std::to_string(GetCurrentProcessId());
-            setMode("v1", pipe);
+            setPipe(pipe);
             PipeServer server(pipe);
             Api api("netdm_byond.dll");
             check(api.invoke(api.init) == "1", "netdm_init failed for inbound byte budget");
@@ -405,7 +382,7 @@ void byteBudgets() {
         // exactly-once delivery of accepted frames plus one new frame.
         {
             const std::string pipe = "netdm-queues-out-" + std::to_string(GetCurrentProcessId());
-            setMode("v1", pipe);
+            setPipe(pipe);
             PipeServer server(pipe);
             Api api("netdm_byond.dll");
             check(api.invoke(api.init) == "1", "netdm_init failed for outbound byte budget");
@@ -477,7 +454,7 @@ void byteBudgets() {
         // be resent on the new one, while a new submission must arrive exactly once.
         {
             const std::string pipe = "netdm-queues-replay-" + std::to_string(GetCurrentProcessId());
-            setMode("v1", pipe);
+            setPipe(pipe);
             {
                 PipeServer server(pipe);
                 Api api("netdm_byond.dll");
@@ -515,71 +492,12 @@ void byteBudgets() {
             }
         }
 
-        // ---- Legacy overflow evicts the oldest lines and preserves the newest in order.
-        {
-            const size_t legacyLimit = kMaxFrameBody + 1;
-            SetEnvironmentVariableA("NETDM_QUEUE_BYTES", std::to_string(legacyLimit).c_str());
-            _putenv_s("NETDM_QUEUE_BYTES", std::to_string(legacyLimit).c_str());
-            const std::string pipe = "netdm-queues-legacy-" + std::to_string(GetCurrentProcessId());
-            setMode("legacy", pipe);
-            PipeServer server(pipe);
-            Api api("netdm_byond.dll");
-            check(api.invoke(api.init) == "1", "netdm_init failed for legacy eviction");
-            server.accept();
-            api.waitConnected("legacy eviction");
-            drainConnectedEvent(api);
-            std::vector<std::string> written;
-            for (int i = 0; i < 20; ++i)
-                written.push_back(patterned(kMaxLegacyBody, R"({"id":)" + std::to_string(i) + R"(,"pad":")",
-                    R"("})", static_cast<char>('a' + (i % 26))));
-            std::atomic<bool> sentDone{false};
-            std::thread writer([&server, &written, &sentDone] {
-                try {
-                    for (const auto& line : written) server.writeLegacy(line);
-                } catch (...) {
-                }
-                sentDone.store(true, std::memory_order_release);
-            });
-            ThreadJoiner writerJoiner{writer};
-            std::vector<std::string> delivered;
-            const auto deadline = Clock::now() + std::chrono::seconds(20);
-            const size_t expectedKept = legacyLimit / kMaxLegacyBody;
-            while (delivered.size() < expectedKept && Clock::now() < deadline) {
-                auto line = api.invoke(api.poll);
-                if (line.empty()) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                    continue;
-                }
-                delivered.push_back(line);
-            }
-            if (!sentDone.load(std::memory_order_acquire)) {
-                const auto joinDeadline = Clock::now() + std::chrono::seconds(5);
-                while (!sentDone.load(std::memory_order_acquire) && Clock::now() < joinDeadline)
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-            server.close();
-            writer.join();
-            check(delivered.size() == expectedKept,
-                "Legacy overflow kept " + std::to_string(delivered.size()) + " of " +
-                std::to_string(written.size()) + " lines");
-            check(delivered.front() == written[written.size() - expectedKept],
-                "Legacy overflow did not evict the oldest lines");
-            check(delivered.back() == written.back(), "Legacy overflow lost the newest line");
-            auto status = api.invoke(api.status);
-            check(numberField(status, "lostResponses") >= 1, "Legacy eviction was not counted as loss");
-            check(numberField(status, "inboundBytes") <= static_cast<long long>(legacyLimit),
-                "Legacy inbound bytes exceeded the budget");
-            check(api.invoke(api.shutdown) == "1", "netdm_shutdown failed after legacy eviction");
-            std::cout << "NETDM_QUEUES_LEGACY_EVICTION_PASS kept=" << expectedKept
-                      << " of " << written.size() << "\n";
-        }
-
         // ---- Default limit and byte reset after a fresh start.
         SetEnvironmentVariableA("NETDM_QUEUE_BYTES", nullptr);
         _putenv_s("NETDM_QUEUE_BYTES", "");
         {
             const std::string pipe = "netdm-queues-default-" + std::to_string(GetCurrentProcessId());
-            setMode("v1", pipe);
+            setPipe(pipe);
             PipeServer server(pipe);
             Api api("netdm_byond.dll");
             check(api.invoke(api.init) == "1", "netdm_init failed for default byte budget");
